@@ -18,6 +18,9 @@
 #include "ff.h"
 #include "vfs_fat_internal.h"
 
+// choose file sytem to use by assigning one of following values to #define STORAGE in file appGlobals.h:
+// - SD_MMC, LittleFS, FFat, SPIFFS
+
 // Storage settings
 int sdMinCardFreeSpace = 100; // Minimum amount of card free Megabytes before sdFreeSpaceMode action is enabled
 int sdFreeSpaceMode = 1; // 0 - No Check, 1 - Delete oldest dir, 2 - Upload oldest dir to FTP/HFS and then delete on SD 
@@ -27,10 +30,10 @@ static bool use1bitMode = true;
 static int sdmmcFreq = BOARD_MAX_SDMMC_FREQ; // board specific default SD_MMC speed
 #endif
 
-enum fsInd {SDMMC, LITTLEFS, SPIFFSS, NONE};
-static fsInd thisFS = NONE; 
-static const char* fsTypes[] = {"SD_MMC", "LittleFS", "SPIFFS"};
-static const char* fsPaths[] = {"/sdcard", "/littlefs", "/spiffs"};
+enum fsInd {SDMMC, LITTLEFS, SPIFFSS, FATFSS, TBD};
+static fsInd thisFS = TBD; 
+static const char* fsTypes[] = {"SD_MMC", "LittleFS", "SPIFFS", "FatFS", "TBD"};
+static const char* fsPaths[] = {"/sdcard", "/littlefs", "/spiffs", "/ffat", "/tbd"};
 
 // hold sorted list of filenames/folders names in order of newest first
 static std::vector<std::string> fileVec;
@@ -108,7 +111,7 @@ static void listFolder(const char* rootDir) {
   while (file) {
     sprintf(fPath, "%s%s", fsPaths[thisFS], file.path());
     fileModifiedDate(fPath, timebuf, sizeof(timebuf));
-    LOG_INF("File: %s, size: %s, date %s", file.path(), fmtSize(file.size()), timebuf);
+    LOG_INF("File: %s, size: %s, Date: %s", file.path(), fmtSize(file.size()), timebuf);
     file = root.openNextFile();
   }
   char totalBytes[20];
@@ -119,9 +122,12 @@ static void listFolder(const char* rootDir) {
 bool startStorage() {
   // start required storage device (SD card or flash file system)
   bool res = false;
+
 #if (!CONFIG_IDF_TARGET_ESP32C3 && !CONFIG_IDF_TARGET_ESP32S2)
-  if ((fs::SDMMCFS*)&STORAGE == &SD_MMC) {
-    thisFS = SDMMC;
+  if ((void*)&STORAGE == (void*)&SD_MMC) {
+  	thisFS = SDMMC;
+    // Yield to scheduler to prevent Task Watchdog timeout before slow operation
+    vTaskDelay(pdMS_TO_TICKS(1));
     res = prepSD_MMC();
     if (res) listFolder(DATA_DIR);
     else snprintf(startupFailure, SF_LEN, STARTUP_FAIL "Check SD card inserted");
@@ -129,31 +135,49 @@ bool startStorage() {
     return res; 
   }
 #endif
-  // One of SPIFFS or LittleFS
-  if (thisFS == NONE) {
+
+  // One of SPIFFS, LittleFS, FatFS
+  if (thisFS == TBD) {
 #ifdef _SPIFFS_H_
-    if ((fs::SPIFFSFS*)&STORAGE == &SPIFFS) {
+    if ((void*)&STORAGE == (void*)&SPIFFS) {
       thisFS = SPIFFSS;
+      // Yield to scheduler to prevent Task Watchdog timeout before slow operation
+      vTaskDelay(pdMS_TO_TICKS(1));
       res = SPIFFS.begin(formatIfMountFailed);
     }
 #endif
 #ifdef _LITTLEFS_H_
-    if ((fs::LittleFSFS*)&STORAGE == &LittleFS) {
+    if ((void*)&STORAGE == (void*)&LittleFS) {
       thisFS = LITTLEFS;
+      // Yield to scheduler to prevent Task Watchdog timeout before slow operation
+      vTaskDelay(pdMS_TO_TICKS(1));
       res = LittleFS.begin(formatIfMountFailed);
       // create data folder if not present
       if (res) LittleFS.mkdir(DATA_DIR);
     }
 #endif
-    if (res) {  
-      // list details of files on file system
-      const char* rootDir = thisFS == LITTLEFS ? DATA_DIR : "/";
-      listFolder(rootDir);
+#ifdef _FATFS_H_
+    if ((void*)&STORAGE == (void*)&FFat) {
+      thisFS = FATFSS;
+      // Yield to scheduler to prevent Task Watchdog timeout before slow operation
+      vTaskDelay(pdMS_TO_TICKS(1));
+      res = FFat.begin(formatIfMountFailed);
+      // create data folder if not present
+      if (res && !FFat.exists(DATA_DIR)) FFat.mkdir(DATA_DIR);
     }
+#endif
+  }
+
+  if (res) {
+    // list details of files on file system
+    const char* rootDir = (thisFS == LITTLEFS) ? DATA_DIR : "/";
+    listFolder(rootDir);
   } else {
-    snprintf(startupFailure, SF_LEN, STARTUP_FAIL "Failed to mount %s", fsTypes[thisFS]);  
+    const char* fsName = (thisFS >= SDMMC && thisFS < TBD) ? fsTypes[thisFS] : "Unknown";
+    snprintf(startupFailure, SF_LEN, STARTUP_FAIL "Failed to mount %s", fsName);  
     dataFilesChecked = true; // disable setupAssist as no file system
   }
+
   debugMemory("startStorage");
   return res;
 }
@@ -177,7 +201,7 @@ void inline getFileDate(File& file, char* fileDate) {
   time_t writeTime = file.getLastWrite();
   struct tm lt;
   localtime_r(&writeTime, &lt);
-  strftime(fileDate, sizeof(fileDate), "%Y-%m-%d %H:%M:%S", &lt);
+  strftime(fileDate, strlen(fileDate), "%Y-%m-%d %H:%M:%S", &lt);
 }
 
 bool checkFreeStorage() { 
@@ -189,7 +213,7 @@ bool checkFreeStorage() {
   else {
     // delete to make space
     while (freeSize < sdMinCardFreeSpace) {
-      char oldestDir[FILE_NAME_LEN];
+      char oldestDir[FILE_NAME_LEN] = {0};
       getOldestDir(oldestDir);
       LOG_WRN("Deleting oldest folder: %s %s", oldestDir, sdFreeSpaceMode == 2 ? "after uploading" : "");
 #if INCLUDE_FTP_HFS
@@ -204,13 +228,13 @@ bool checkFreeStorage() {
   return res;
 } 
 
-void setFolderName(const char* fname, char* fileName) {
+void setFolderName(const char* fname, char* fileName, size_t fileNameSize) {
   // set current or previous folder 
   char partName[FILE_NAME_LEN];
   if (strchr(fname, '~') != NULL) {
     if (!strcmp(fname, currentDir)) {
       dateFormat(partName, sizeof(partName), true);
-      strcpy(fileName, partName);
+      snprintf(fileName, fileNameSize, "%s", partName);
       LOG_INF("Current directory set to %s", fileName);
     }
     else if (!strcmp(fname, previousDir)) {
@@ -220,10 +244,10 @@ void setFolderName(const char* fname, char* fileName) {
       tm->tm_mday -= 1;
       time_t prev = mktime(tm);
       strftime(partName, sizeof(partName), "/%Y%m%d", localtime(&prev));
-      strcpy(fileName, partName);
+      snprintf(fileName, fileNameSize, "%s", partName);
       LOG_INF("Previous directory set to %s", fileName);
-    } else strcpy(fileName, ""); 
-  } else strcpy(fileName, fname);
+    } else fileName[0] = 0;
+  } else snprintf(fileName, fileNameSize, "%s", fname);
 }
 
 bool listDir(const char* fname, char* jsonBuff, size_t jsonBuffLen, const char* extension) {
@@ -232,7 +256,7 @@ bool listDir(const char* fname, char* jsonBuff, size_t jsonBuffLen, const char* 
   char partJson[200]; // used to build SD page json buffer
   bool noEntries = true;
   char fileName[FILE_NAME_LEN];
-  setFolderName(fname, fileName);
+  setFolderName(fname, fileName, sizeof(fileName));
 
   // check if folder or file
   if (strstr(fileName, extension) != NULL) {
@@ -245,7 +269,7 @@ bool listDir(const char* fname, char* jsonBuff, size_t jsonBuffLen, const char* 
     bool returnDirs = strlen(fileName) > 1 ? (strchr(fileName+1, '/') == NULL ? false : true) : true; 
     // open relevant folder to list contents
     File root = STORAGE.open(fileName);
-    if (strlen(fileName)) {
+    if (fileName[0]) {
       if (!root) LOG_WRN("Failed to open directory %s", fileName);
       else if (!root.isDirectory()) LOG_WRN("Not a directory %s", fileName);
       LOG_VRB("Retrieving %s in %s", returnDirs ? "folders" : "files", fileName);
@@ -279,14 +303,18 @@ bool listDir(const char* fname, char* jsonBuff, size_t jsonBuffLen, const char* 
   else {
     // build json string content
     sort(fileVec.begin(), fileVec.end(), std::greater<std::string>());
-    for (auto fileInfo : fileVec) {
-      if (strlen(jsonBuff) + strlen(fileInfo.c_str()) < jsonBuffLen) strcat(jsonBuff, fileInfo.c_str());
-      else {
-        LOG_WRN("Too many folders/files to list %u+%u in %u bytes", strlen(jsonBuff), strlen(partJson), jsonBuffLen);
+    size_t buffLen = strlen(jsonBuff);
+    for (const auto& fileInfo : fileVec) {
+      size_t infoLen = fileInfo.length();
+      if (buffLen + infoLen < jsonBuffLen) {
+        snprintf(jsonBuff + buffLen, jsonBuffLen - buffLen, "%s", fileInfo.c_str());
+        buffLen += infoLen;
+      } else {
+        LOG_WRN("Too many folders/files to list %u+%u in %u bytes", buffLen, infoLen, jsonBuffLen);
         break;
       }
     }
-    jsonBuff[strlen(jsonBuff)-1] = '}'; // lose trailing comma 
+    jsonBuff[buffLen - 1] = '}'; // lose trailing comma
   }
   fileVec.clear();
   return hasExtension;
@@ -307,14 +335,13 @@ static void deleteOthers(const char* baseFile) {
 void deleteFolderOrFile(const char* deleteThis) {
   // delete supplied file or folder, unless it is a reserved folder
   char fileName[FILE_NAME_LEN];
-  setFolderName(deleteThis, fileName);
+  setFolderName(deleteThis, fileName, sizeof(fileName));
   File df = STORAGE.open(fileName);
   if (!df) {
     LOG_WRN("Failed to open %s", fileName);
     return;
   }
-  if (df.isDirectory() && (strstr(fileName, "System") != NULL 
-      || strstr("/", fileName) != NULL)) {
+  if (df.isDirectory() && (strstr(fileName, "System") != NULL)) {
     df.close();   
     LOG_WRN("Deletion of %s not permitted", fileName);
     delay(1000); // reduce thrashing on same error
@@ -327,7 +354,7 @@ void deleteFolderOrFile(const char* deleteThis) {
     File file = df.openNextFile();
     while (file) {
       char filepath[FILE_NAME_LEN];
-      strcpy(filepath, file.path()); 
+      snprintf(filepath, sizeof(filepath), "%s", file.path());
       if (file.isDirectory()) LOG_INF("  DIR : %s", filepath);
       else {
         size_t fSize = file.size();
@@ -365,7 +392,7 @@ static esp_err_t writeHeader(File& inFile, httpd_req_t* req) {
   // Calculate and set the checksum
   uint32_t checksum = 0;
   for (const auto& ch : tarHeader) checksum += ch;
-  sprintf(tarHeader + 148, "%06lo", checksum); // six digit octal number with leading zeroes followed by a NUL and then a space.
+  sprintf(tarHeader + 148, "%06lo ", checksum); // six digit octal number with leading zeroes followed by a NUL and then a space.
   return httpd_resp_send_chunk(req, tarHeader, BLOCKSIZE);
 }
 
@@ -374,11 +401,11 @@ esp_err_t downloadFile(File& df, httpd_req_t* req) {
   // setup download header, create zip file if required, and download file
   esp_err_t res = ESP_OK;
   bool needZip = false;
-  char downloadName[FILE_NAME_LEN];
-  strcpy(downloadName, df.name());
+  char downloadName[IN_FILE_NAME_LEN];
+  snprintf(downloadName, sizeof(downloadName), "%s", df.name());
   size_t downloadSize = df.size();
-  char fsSavePath[FILE_NAME_LEN];
-  strcpy(fsSavePath, inFileName);
+  char fsSavePath[IN_FILE_NAME_LEN];
+  snprintf(fsSavePath, sizeof(fsSavePath), "%s", inFileName);
 #ifdef ISCAM
   changeExtension(fsSavePath, CSV_EXT);
   
@@ -411,7 +438,7 @@ esp_err_t downloadFile(File& df, httpd_req_t* req) {
   snprintf(contentDisp, sizeof(contentDisp) - 1, "attachment; filename=%s", downloadName);
   httpd_resp_set_hdr(req, "Content-Disposition", contentDisp);
   char contentLength[10];
-  snprintf(contentLength, sizeof(contentLength) - 1, "%i", downloadSize);
+  snprintf(contentLength, sizeof(contentLength) - 1, "%zu", downloadSize);
   httpd_resp_set_hdr(req, "Content-Length", contentLength);
 
   if (needZip) {
@@ -448,7 +475,7 @@ esp_err_t downloadFile(File& df, httpd_req_t* req) {
 bool formatSDcard() {
   // format SD card, erases existing content
   // can take some time to complete
-  // invoke from url: <cam ip>/control?formatSD=1
+  // invoke from url: <cam ip>/control?formatsd=1
   LOG_INF("Format the SD card, wait ...");
   char drv[3] = {'0', ':', 0};
   const size_t workbuf_size = 4096;

@@ -18,7 +18,6 @@
 /*********************** Fixed defines leave as is ***********************/ 
 /** Do not change anything below here unless you know what you are doing **/
 
-#define STATIC_IP_OCTAL "152" // dev only
 #define DEBUG_MEM false // leave as false
 #define FLUSH_DELAY 0 // for debugging crashes
 #define DBG_ON false // esp debug output
@@ -28,7 +27,7 @@
 #define USE_IP6 false
 
 #define APP_NAME "VoiceChanger" // max 15 chars
-#define APP_VER "1.10"
+#define APP_VER "2.0"
 
 #define HTTP_CLIENTS 2 // http, ws
 #define MAX_STREAMS 0
@@ -56,7 +55,7 @@
 #define ISVC // VC specific code in generics
 
 // to determine if newer data files need to be loaded
-#define CFG_VER 7
+#define CFG_VER 8
 
 #ifdef CONFIG_IDF_TARGET_ESP32S3 
 #define SERVER_STACK_SIZE (1024 * 8)
@@ -79,6 +78,9 @@
 #define TGRAM_STACK_SIZE (1024 * 6)
 #define TELEM_STACK_SIZE (1024 * 4)
 #define UART_STACK_SIZE (1024 * 2)
+#define STATUS_STACK_SIZE (1024 * 4)
+#define CHECK_STACK_SIZE (1024 * 6)
+#define LED_STACK_SIZE (1024 * 2)
 
 // task priorities
 #define HTTP_PRI 5
@@ -86,8 +88,11 @@
 #define STICK_PRI 5
 #define LED_PRI 1
 #define SERVO_PRI 1
-#define LOG_PRI 1
+#define LOG_PRI 2
 #define BATT_PRI 1
+#define STATUS_PRI 1
+#define CHECK_PRI 1
+#define LED_PRI 1
 
 #define FILE_EXT "wav"
 #define DMA_BUFF_LEN 1024 // used for I2S buffer size
@@ -96,12 +101,11 @@
 #define OSAMP 4 // 4 for moderate quality, 32 for best quality
 #define MIC_GAIN_CENTER 3 // mid point
 
-
-
 /******************** Function declarations *******************/
 
 enum audioAction {NO_ACTION, UPDATE_CONFIG, RECORD_ACTION, PLAY_ACTION, PASS_ACTION, WAV_ACTION, STOP_ACTION};
 enum stepperModel {BYJ_48, BIPOLAR_8mm};
+enum class DevStatus : uint8_t { READY, STARTING, FAILURE, Count };  // device status shown by LED
 
 // global app specific functions
 void applyFilters();
@@ -117,9 +121,7 @@ void prepPeripherals();
 void prepRTSP();
 void setI2Schan(int whichChan);
 void setLamp(uint8_t lampVal);
-void setupAudioLed();
-void setupFilters();
-void setupVC();
+void setupFilters();;
 void setupWeb();
 void smbPitchShiftInit(float _pitchShift, long _fftFrameSize, long _osamp, float sampleRate);
 void smbPitchShift(size_t numSampsToProcess, int16_t *indata, int16_t *outdata);
@@ -156,7 +158,7 @@ extern int saudioDataPin;
 extern int ledBarClock;
 extern int ledBarData;
 extern int switchModePin;
-extern bool volatile stopAudio;
+extern std::atomic<bool> stopAudio;
 extern SemaphoreHandle_t audioSemaphore;
 
 // web filter parameters
@@ -204,11 +206,12 @@ extern int16_t* sampleBuffer; // audio samples output buffer
 extern const size_t sampleBytes;
 extern uint8_t* audioBuffer; // streaming
 extern size_t audioBytes;
-extern volatile audioAction THIS_ACTION;
+extern std::atomic<audioAction> THIS_ACTION;
 extern bool ledBarUse; // true for MY9921 led bar
 extern int lampPin; // if useLamp is true
 extern uint8_t* recAudioBuffer; // store recording
 extern size_t recAudioBytes;
+extern bool useUart;
 
 // RTSP 
 extern int quality; // Variable to hold quality for RTSP frame

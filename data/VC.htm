@@ -357,6 +357,10 @@
         transform: translate(50%,50%); 
       }
       
+      .btnText {
+        transform: translate(0%,70%); 
+      }
+      
       
       /*** range slider ***/
       
@@ -509,7 +513,7 @@
         <button class="tablinks active" name="VoiceChanger" id="mainTab">VoiceChanger</button>
         <button class="tablinks" name="ShowLog">Show Log</button>
         <button class="tablinks" name="EditConfig">Edit Config</button>
-        <a href="/web?OTA.htm"><button class="tablinks">OTA Upload</button></a>
+        <button class="tablinks" onclick="window.location.href='/web?OTA.htm'">OTA Upload</button>
       </ul>
     </div>
     <div id="VoiceChanger" class="tabcontent" style="display:block">
@@ -928,6 +932,7 @@
       'use strict'
       
       let refreshInterval = 30000; 
+      let heartbeatInterval = 5000;
       let appClock = Math.ceil(Date.now() / 1000);
 
       function processStatus(dest, key, value, fromUser = true) {
@@ -1048,7 +1053,7 @@
         outputSpkr(bufferData); // ArrayBuffer containing PCM 16kHz audio data
       }
 
-      function customWsMsg(data) {
+      function customSvrMsg(data) {
         // start / stop browser mic sending to app
         const thisButton = $('#micRem');
         if (data == "#M1") {
@@ -1057,6 +1062,18 @@
         } else if (data == "#M0") {
           deactivateButton(thisButton);
           closeMic(0);
+        }
+        // action on playback finished
+        else if (data == "#P1") {
+          // notify worklet that server has finished sending audio
+          if (spkrClosed()) deactivateButton($('#play')); // no speaker running
+        }
+        else if (data == "#P2") {
+          // worklet reports audio output finished
+          deactivateButton($('#play')); // no speaker running
+        }
+        else if (data == "#R1") {
+          deactivateButton($('#record'));
         }
       }
 
@@ -1072,15 +1089,12 @@
       const doLoadStatus = false;
       const doRefreshTimer = false;
       const doCustomSync = false;
-      const doHeartbeat = false;
+      const doHeartbeat = true;
       const doInitSSE = false;
  
-      const scriptFiles = ['/web?common.js', '../../CommonMaster/Latest/common.js'];
-      for (let i = 0; i < scriptFiles.length; i++) {
-        const scriptElement = document.createElement('script');
-        scriptElement.src = scriptFiles[i];
-        document.body.appendChild(scriptElement);
-      }
+      const scriptElement = document.createElement('script');
+      scriptElement.src = (window.location.protocol === "file:") ? '../../CommonMaster/common.js' : '/web?common.js';
+      document.body.appendChild(scriptElement);
       
       window.addEventListener('load', function() {
         initialise();

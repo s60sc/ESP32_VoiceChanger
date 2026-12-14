@@ -16,27 +16,17 @@
 #include "appGlobals.h"
 
 void setup() {
-  logSetup();
-  // prep flash storage & load saved user configuration
-  if (startStorage()) loadConfig();
+  bool res = utilsStartup();
   if (!psramFound()) LOG_WRN("PSRAM not present - record and play not available");
-
-#ifdef DEV_ONLY
-  devSetup();
-#endif
-
-  // connect wifi or start config AP if router details not available
-  startNetwork();
-  if (startWebServer()) {
-    // start app services
-    setupAudioLed();
-    prepPeripherals();
-    setupVC();
-#if INCLUDE_RTSP
-    prepRTSP();
-#endif
-    checkMemory();
+  // start network
+  if (startNetwork()) {
+    if (res) {
+      // start app services
+      appSetup();
+      checkMemory();
+    }
   }
+  if (checkAppReady()) xSemaphoreGive(audioSemaphore);
 }
 
 void loop() {

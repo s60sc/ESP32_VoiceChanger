@@ -4,14 +4,14 @@
 // - servos, eg camera pan / tilt / steer
 // - DS18B20 temperature sensor
 // - battery voltage measurement
-// - lamp LED driver (PWM or WS2812 / SK6812)
 // - 3 pin joystick 
 // - MY9221 based LED Bar, eg 10 segment Grove LED Bar
 // - 5 wire 28BYJ-48 Unipolar Stepper Motor with ULN2003 Motor Driver
 // - 4 wire Bipolar Stepper Motor with MX1508 H-Bridge Motor Driver
+// - uBlox GNSS M10 global positioning system
 //
 // Peripherals can be hosted directly on the client ESP, or on
-// a separate IO Extender ESP if the client ESP has limited free 
+// a separate Auxiliary ESP if the client ESP has limited free
 // pins, eg ESP-Cam module
 // External peripherals should have low data rate and not require fast response,
 // so interrupt driven input pins should be monitored internally by the client.
@@ -19,21 +19,18 @@
 //
 // Pin numbers must be > 0.
 //
-// s60sc 2022 - 2025
+// s60sc 2022 - 2026
 //
 
 #include "appGlobals.h"
 
 #if INCLUDE_PERIPH
 #include "driver/ledc.h"
+#include "driver/uart.h"
 
 // peripherals used
 bool pirUse; // true to use PIR for motion detection
 bool ledBarUse; // true to use led bar
-uint8_t lampLevel; // brightness of on board lamp led 
-bool lampAuto = false; // if true in conjunction with pirUse and accelUse, switch on lamp when PIR or accelerometer activated at night
-bool lampNight; // if true, lamp comes on at night (not used)
-int lampType; // how lamp is used
 bool voltUse; // true to report on ADC pin eg for for battery
 bool stickUse; // true to use joystick
 bool buzzerUse; // true to use buzzer
@@ -46,7 +43,6 @@ bool RCactive = false;
 
 // sensors 
 int pirPin; // if pirUse is true
-int lampPin;
 int buzzerPin; // if buzzerUse is true
 
 // Camera servos 
@@ -61,6 +57,8 @@ int ds18b20Pin; // if INCLUDE_DS18B20 true
 int voltPin; 
 
 // additional peripheral configuration
+bool pirVal = false;
+
 // configure for specific servo model, eg for SG90
 int servoMinAngle; // degrees
 int servoMaxAngle;
@@ -105,14 +103,16 @@ uint8_t stepINpins[stepperPins];
 
 static void doStep();
 void setStickTimer(bool restartTimer, uint32_t interval);
-void setLamp(uint8_t lampVal);
 
 
 // individual pin sensor / controller functions
 
 bool getPIRval() {
   // get PIR or radar sensor status 
-  return digitalRead(pirPin); 
+  if (pirUse) {
+    if (pirPin) pirVal = digitalRead(pirPin);
+  }
+  return pirVal;
 }
 
 void buzzerAlert(bool buzzerOn) {
@@ -128,11 +128,15 @@ void buzzerAlert(bool buzzerOn) {
 
 // Control a Pan-Tilt-Camera stand using two servos connected to pins specified above
 // Or control an RC servo
-// Only tested for SG90 style servos
+// Only tested for SG90 9g and DS-M005 2g style servos
 // Typically, wiring is:
-// - orange: signal
-// - red: 5V
+// - orange: 3V3 signal
+// - red: 3V3 or 5V
 // - brown: GND
+
+// Pulse width values
+// SG90:    min 544, max 2400
+// DS-M005: min 500, max 2500
 //
 #define PWM_FREQ 50 // hertz
 #define DUTY_BIT_DEPTH 12 // max for ESP32-C3 is 14
@@ -145,15 +149,17 @@ static int dutyCycle (int angle) {
   // calculate duty cycle for given angle
   angle = constrain(angle, servoMinAngle, servoMaxAngle);
   int pulseWidth = map(angle, servoMinAngle, servoMaxAngle, servoMinPulseWidth, servoMaxPulseWidth);
-  return pow(2, DUTY_BIT_DEPTH) * pulseWidth * PWM_FREQ / USECS;
+  return powf(2, DUTY_BIT_DEPTH) * pulseWidth * PWM_FREQ / USECS;
 }
 
 static int changeAngle(uint8_t servoPin, int newVal, int oldVal, bool useDelay = true) {
   // change angle of given servo
-  int incr = newVal - oldVal > 0 ? 1 : -1;
-  for (int angle = oldVal; angle != newVal + incr; angle += incr) {
-    ledcWrite(servoPin, dutyCycle(angle));
-    if (useDelay) delay(servoDelay); // set rate of change
+  if (newVal != oldVal) {
+    int incr = newVal - oldVal > 0 ? 1 : -1;
+    for (int angle = oldVal; angle != newVal + incr; angle += incr) {
+      ledcWrite(servoPin, dutyCycle(angle));
+      if (useDelay) delay(servoDelay); // set rate of change
+    }
   }
   return newVal;
 }
@@ -188,20 +194,26 @@ void setSteering(int steerVal) {
 
 static void prepServos() {
   if (SVactive) {
-    if (servoPanPin) ledcAttach(servoPanPin, PWM_FREQ, DUTY_BIT_DEPTH); 
-    else LOG_WRN("No servo pan pin defined");
-    if (servoTiltPin) ledcAttach(servoTiltPin, PWM_FREQ, DUTY_BIT_DEPTH);
-    else LOG_WRN("No servo tilt pin defined");
+    if (servoPanPin) {
+      ledcAttach(servoPanPin, PWM_FREQ, DUTY_BIT_DEPTH);
+      ledcWrite(servoPanPin, dutyCycle(servoCenter)); // write center directly
+    } else LOG_WRN("No servo pan pin defined");
+    if (servoTiltPin) {
+      ledcAttach(servoTiltPin, PWM_FREQ, DUTY_BIT_DEPTH);
+      ledcWrite(servoTiltPin, dutyCycle(servoCenter));
+    } else LOG_WRN("No servo tilt pin defined");
   }
-  if (RCactive && servoSteerPin) ledcAttach(servoSteerPin, PWM_FREQ, DUTY_BIT_DEPTH);
-  oldPanVal = oldTiltVal = oldSteerVal = servoCenter + 1;
+  if (RCactive && servoSteerPin) {
+    ledcAttach(servoSteerPin, PWM_FREQ, DUTY_BIT_DEPTH);
+    ledcWrite(servoSteerPin, dutyCycle(servoCenter));
+  }
+  // initialise old values to match the physical position just written
+  oldPanVal = oldTiltVal = oldSteerVal = servoCenter;
 
   if (SVactive || (RCactive && servoSteerPin)) {
-    xTaskCreateWithCaps(&servoTask, "servoTask", SERVO_STACK_SIZE, NULL, SERVO_PRI, &servoHandle, HEAP_MEM); 
-    // initial angle
-    if (servoPanPin) setCamPan(servoCenter);
-    if (servoTiltPin) setCamTilt(servoCenter);
-    if (servoSteerPin) setSteering(servoCenter);
+    xTaskCreateWithCaps(&servoTask, "servoTask", SERVO_STACK_SIZE, NULL, SERVO_PRI, &servoHandle, STACK_MEM);
+    newPanVal = newTiltVal = newSteerVal = servoCenter;
+    LOG_INF("Servo pin usage: %d, %d, %d", servoPanPin, servoTiltPin, servoSteerPin);
   }
 }
 
@@ -216,22 +228,18 @@ static void prepServos() {
     If DS18B20 is not present, use ESP internal temperature sensor
 */
 
-#if INCLUDE_DS18B20
-#if __has_include("../libraries/DallasTemperature/DallasTemperature.h") 
-#include <OneWire.h> // https://github.com/PaulStoffregen/OneWire
-#include <DallasTemperature.h> // https://github.com/milesburton/Arduino-Temperature-Control-Library
-#else
-#error "Need to install DallasTemperature and OneWire libraries"
-#endif
-#endif
-
-// configuration
 static float dsTemp = NULL_TEMP;
-TaskHandle_t DS18B20handle = NULL;
 static bool haveDS18B20 = false;
 
-static void DS18B20task(void* pvParameters) {
 #if INCLUDE_DS18B20
+#if __has_include("../libraries/DallasTemperature/DallasTemperature.h")
+#include <OneWire.h> // https://github.com/PaulStoffregen/OneWire
+#include <DallasTemperature.h> // https://github.com/milesburton/Arduino-Temperature-Control-Library
+
+// configuration
+TaskHandle_t DS18B20handle = NULL;
+
+static void DS18B20task(void* pvParameters) {
   // get current temperature from DS18B20 device
   OneWire oneWire(ds18b20Pin);
   DallasTemperature sensors(&oneWire);
@@ -254,13 +262,17 @@ static void DS18B20task(void* pvParameters) {
     // retry setting up ds18b20
     delay(10000);
   }
-#endif
 }
+
+#else
+#error "Need to install DallasTemperature and OneWire libraries"
+#endif
+#endif // INCLUDE_DS18B20
 
 void prepTemperature() {
 #if INCLUDE_DS18B20
   if (ds18b20Pin) {
-    xTaskCreateWithCaps(&DS18B20task, "DS18B20task", DS18B20_STACK_SIZE, NULL, DS18B20_PRI, &DS18B20handle, HEAP_MEM); 
+    xTaskCreateWithCaps(&DS18B20task, "DS18B20task", DS18B20_STACK_SIZE, NULL, DS18B20_PRI, &DS18B20handle, STACK_MEM); 
     haveDS18B20 = true;
     LOG_INF("Using DS18B20 sensor");
   } else LOG_WRN("No DS18B20 pin defined, using chip sensor if present");
@@ -271,25 +283,25 @@ float readTemperature(bool isCelsius, bool onlyDS18) {
   // return latest read temperature value in celsius (true) or fahrenheit (false), unless error
   if (onlyDS18) return dsTemp;
   if (!haveDS18B20) dsTemp = readInternalTemp();
-  return (dsTemp > NULL_TEMP) ? (isCelsius ? dsTemp : (dsTemp * 1.8) + 32.0) : dsTemp;
+  return (dsTemp > NULL_TEMP) ? (isCelsius ? dsTemp : (dsTemp * 1.8f) + 32.0f) : dsTemp;
 }
 
-float getNTCcelsius (uint16_t resistance, float oldTemp) {
+float getNTCcelsius(uint16_t resistance, float oldTemp) {
   // convert NTC thermistor resistance reading to celsius
-  double Temp = log(resistance);
-  Temp = 1 / (0.001129148 + (0.000234125 + (0.0000000876741 * Temp * Temp )) * Temp);
-  Temp = (Temp == 0) ? oldTemp : Temp - 273.15; // if 0 then didnt get a reading
-  return (float) Temp;
+  if (resistance == 0) return oldTemp; // if 0 then didnt get a reading
+  float temp = logf(static_cast<float>(resistance));
+  temp = 1.0f / (0.001129148f + (0.000234125f + (0.0000000876741f * temp * temp)) * temp);
+  return temp - 273.15f;
 }
 
 /************ battery monitoring ************/
 
 // Read voltage from battery connected to ADC pin
 // input battery voltage may need to be reduced by voltage divider resistors to keep it below 3V3.
-static float currentVoltage = -1.0; // no monitoring
-TaskHandle_t battHandle = NULL;
+static float currentVoltage = -1.0f; // no monitoring
+TaskHandle_t battHandle = nullptr;
 
-float readVoltage()  {
+float readVoltage() {
   return currentVoltage;
 }
 
@@ -297,133 +309,46 @@ static void battTask(void* parameter) {
   if (voltInterval < 1) voltInterval = 1;
   while (true) {
     // convert analog reading to corrected voltage.  analogReadMilliVolts() not working
-    currentVoltage = (float)(smoothAnalog(voltPin)) * 3.3 * voltDivider / MAX_ADC;
+    currentVoltage = static_cast<float>(smoothAnalog(voltPin)) * 3.3f * static_cast<float>(voltDivider) / static_cast<float>(MAX_ADC);
 
     static bool sentExtAlert = false;
     if (currentVoltage < voltLow && !sentExtAlert) {
       sentExtAlert = true; // only sent once per esp32 session
-      char battMsg[20];
-      sprintf(battMsg, "Voltage is %0.2fV", currentVoltage);
+      char battMsg[24];
+      snprintf(battMsg, sizeof(battMsg), "Voltage is %0.2fV", currentVoltage);
       externalAlert("Low battery", battMsg);
     }
-    delay(voltInterval * 60 * 1000); // mins
+    delay(static_cast<uint32_t>(voltInterval) * 60UL * 1000UL); // mins
   }
-  vTaskDelete(NULL);
+  vTaskDelete(nullptr);
 }
 
 static void setupBatt() {
   if (voltUse) {
   	if (voltPin) {
-      xTaskCreateWithCaps(&battTask, "battTask", BATT_STACK_SIZE, NULL, BATT_PRI, &battHandle, HEAP_MEM);
+      xTaskCreateWithCaps(&battTask, "battTask", BATT_STACK_SIZE, NULL, BATT_PRI, &battHandle, STACK_MEM);
       LOG_INF("Monitor batt voltage");
       debugMemory("setupBatt");
     } else LOG_WRN("No voltage pin defined");
   }
 }
 
-/********************* LED Lamp Driver **********************/
-
-#define RGB_BITS 24  // WS2812 / SK6812 has 24 bit color in RGB order
-static bool lampInit = false;
-#if defined(USE_WS2812)
-static rmt_data_t ledData[RGB_BITS];
-#endif
-
-static void setupLamp() {
-  // setup lamp LED according to board type
-  // assumes led wired as active high (ESP32 lamp led on pin 4 is active high, signal led on pin 33 is active low)
-  lampInit = false;
-#if defined(LED_GPIO_NUM)
-  if (lampPin <= 0) {
-    lampPin = LED_GPIO_NUM;
-    char lampPinStr[3];
-    sprintf(lampPinStr, "%d", lampPin);
-    updateStatus("lampPin", lampPinStr);
-  }
-#endif
-
-  if (lampPin) {
-    lampInit = true;
-#if defined(USE_WS2812)
-    // WS2812 RGB high intensity led
-    if (rmtInit(lampPin, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000)) 
-      LOG_INF("Setup WS2812 Lamp Led on pin %d", lampPin);
-    else {
-      LOG_WRN("Failed to setup WS2812 on pin %u", lampPin);
-      lampInit = false;
-    }
-#else
-    // assume PWM LED
-    ledcAttach(lampPin, 5000, DUTY_BIT_DEPTH); // freq, resolution
-    setLamp(0);
-    LOG_INF("Setup PWM Lamp Led on pin %d", lampPin);
-#endif
-  }
-  if (lightsRCpin > 1) pinMode(lightsRCpin, OUTPUT);
-}
-
-void setLamp(uint8_t lampVal) {
-  // control lamp status
-  if (lampPin) {
-    if (!lampInit) setupLamp();
-    if (lampInit) {
-#if defined(USE_WS2812)
-      // WS2812 LED - set white color and apply lampVal (0 = off, 15 = max)
-      uint8_t RGB[3]; // each color is 8 bits
-      lampVal = lampVal == 15 ? 255 : lampVal * 16;
-      for (uint8_t i = 0; i < 3; i++) {
-        RGB[i] = lampVal;
-        // apply WS2812 bit encoding pulse timing per bit
-        for (uint8_t j = 0; j < 8; j++) { 
-          int bit = (i * 8) + j;
-          if ((RGB[i] << j) & 0x80) { // get left most bit first
-            // bit = 1
-            ledData[bit].level0 = 1;
-            ledData[bit].duration0 = 8;
-            ledData[bit].level1 = 0;
-            ledData[bit].duration1 = 4;
-          } else {
-            // bit = 0
-            ledData[bit].level0 = 1;
-            ledData[bit].duration0 = 4;
-            ledData[bit].level1 = 0;
-            ledData[bit].duration1 = 8;
-          }
-        }
-      }
-      rmtWrite(lampPin, ledData, RGB_BITS, RMT_WAIT_FOR_EVER);
-#else
-      // assume PWM LED, set lamp brightness using PWM (0 = off, 15 = max)
-      uint8_t valueMax = 15;
-      uint32_t duty = (pow(2, DUTY_BIT_DEPTH) / valueMax) * min(lampVal, valueMax);
-      ledcWrite(lampPin, duty);
-#endif
-    }
-  }
-}
-
-void twinkleLed(uint8_t ledPin, uint16_t interval, uint8_t blinks) {
-  // twinkle led, for given number of blinks, 
-  //  with given interval in ms between blinks
-  bool ledState = true;
-  for (int i=0; i<blinks*2; i++) {
-    digitalWrite(ledPin, ledState);
-    delay(interval);
-    ledState = !ledState;
-  }
-}
-
 void setLightsRC(bool lightsOn) {
-  // on / off RC light 
-  if (lightsRCpin > 0) digitalWrite(lightsRCpin, lightsOn);
+  // on / off RC light
+  if (lightsRCpin) {
+    pinMode(lightsRCpin, OUTPUT); 
+    digitalWrite(lightsRCpin, lightsOn);
+  }
 }
 
 static void prepPIR() {
   if (pirUse) {
     if (pirPin) pinMode(pirPin, INPUT_PULLDOWN); // pulled high for active
     else {
-      pirUse = false;
-      LOG_WRN("No PIR pin defined");
+      if (!useUart) {
+        pirUse = false;
+        LOG_WRN("No PIR pin defined");
+      }
     }
   }
   if (relayPin) pinMode(relayPin, OUTPUT);
@@ -439,12 +364,12 @@ static void prepPIR() {
 static const int sRate = 1; // samples per analog reading
 static int xOffset = 0; // x zero offset
 static int yOffset = 0; // y zero offset
-static bool lightsChanged = false;
+static std::atomic<bool> lightsChanged = false;
 TaskHandle_t stickHandle = NULL;
 
 static void IRAM_ATTR buttonISR() {
   // joystick button pressed - toggle state
-  lightsChanged = !lightsChanged;
+  lightsChanged.store(!lightsChanged.load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
 
 static void IRAM_ATTR stickISR() {
@@ -452,7 +377,7 @@ static void IRAM_ATTR stickISR() {
   BaseType_t xHigherPriorityTaskWoken = pdFALSE;
   if (stickHandle) {
     vTaskNotifyGiveFromISR(stickHandle, &xHigherPriorityTaskWoken); 
-    if (xHigherPriorityTaskWoken == pdTRUE) portYIELD_FROM_ISR();
+    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
   }
 }
 
@@ -492,8 +417,9 @@ static void stickTask (void *pvParameter) {
 #if INCLUDE_MCPWM
       motorSpeed(motorCycle);
 #endif
-      if (lightsChanged != lightsStatus) setLightsRC(lightsChanged);
-      lightsStatus = lightsChanged;
+      bool lightsChangedNow = lightsChanged.load(std::memory_order_relaxed);
+      if (lightsChangedNow != lightsStatus) setLightsRC(lightsChangedNow);
+      lightsStatus = lightsChangedNow;
       LOG_VRB("Xpos %d, Ypos %d, button %d", xPos, yPos, lightsStatus);
     }
     if (stepperUse) doStep();
@@ -511,7 +437,7 @@ static void prepJoystick() {
         pinMode(stickzPushPin, INPUT_PULLUP);
         attachInterrupt(digitalPinToInterrupt(stickzPushPin), buttonISR, FALLING); 
       }
-      if (stickHandle == NULL) xTaskCreateWithCaps(&stickTask, "stickTask", STICK_STACK_SIZE , NULL, STICK_PRI, &stickHandle, HEAP_MEM);
+      if (stickHandle == NULL) xTaskCreateWithCaps(&stickTask, "stickTask", STICK_STACK_SIZE , NULL, STICK_PRI, &stickHandle, STACK_MEM);
       setStickTimer(true, waitTime * 1000);
       LOG_INF("Joystick available");
     } else {
@@ -566,7 +492,7 @@ static void prepStepper() {
         digitalWrite(stepINpins[i], LOW);
       }
       // stickTask provides speed control timer
-      if (stickHandle == NULL) xTaskCreateWithCaps(&stickTask, "stickTask", STICK_STACK_SIZE , NULL, STICK_PRI, &stickHandle, HEAP_MEM);   
+      if (stickHandle == NULL) xTaskCreateWithCaps(&stickTask, "stickTask", STICK_STACK_SIZE , NULL, STICK_PRI, &stickHandle, STACK_MEM);   
       LOG_INF("Stepper motor on pins: %d, %d, %d, %d", stepINpins[0], stepINpins[1], stepINpins[2], stepINpins[3]);
       // NOTE: very first step after motor power may not occur or be reversed 
     } else {
@@ -579,11 +505,8 @@ static void prepStepper() {
 static void nextPhase(bool changeDir = false) {
   // identify next phase
   if (changeDir) clockwise = !clockwise; // amend next phase to account for change in direction
-  if (clockwise) {
-    if (stepPhase-- <= 0) stepPhase = stepPhases - 1;
-  } else {
-    if (++stepPhase >= stepPhases) stepPhase = 0;
-  }
+  if (clockwise) stepPhase = (stepPhase == 0) ? stepPhases - 1 : stepPhase - 1;
+  else if (++stepPhase >= stepPhases) stepPhase = 0;
 }
 
 void stepperRun(float RPM, float revFraction, bool _clockwise, stepperModel thisStepper) {
@@ -594,7 +517,7 @@ void stepperRun(float RPM, float revFraction, bool _clockwise, stepperModel this
   modelIndex = stepPhases * thisStepper;
   if (clockwise != _clockwise) {
     // change of direction, modify next phase to be in reversed sequence
-    nextPhase(true);  
+    nextPhase(true);
     nextPhase();
   }
   uint32_t stepDelay = 60 * USECS / RPM; // duration of 1 rev in microsecs
@@ -607,7 +530,8 @@ void stepperRun(float RPM, float revFraction, bool _clockwise, stepperModel this
 
 static void doStep() {
   // called from sticktask to do single step in sequence
-  if (stepsToDo--) {
+  if (stepsToDo > 0) { 
+    stepsToDo--;
     for (int i = 0; i < stepperPins; i++) digitalWrite(stepINpins[i], pinSequence[modelIndex + stepPhase][i]);
     nextPhase();
   } else {
@@ -667,7 +591,7 @@ void ledBarClear() {
 
 void ledBrightness(uint8_t whichLed, float brightness) {
   // brightness is a float 0.0 <> 1.0, converted to one of 8 brightness levels or off
-  ledLevel[whichLed] |= (1 << (uint8_t)(8 * brightness)) - 1;
+  ledLevel[whichLed] |= (1 << (uint8_t)(8.0f * brightness)) - 1;
 }
 
 void ledBarUpdate() {
@@ -688,10 +612,10 @@ void ledBarGauge(float level) {
   // as a proportion of level between 0.0 and 1.0
   // least significant leds are full brightness and most significant led
   // has a proportional brightness
-  level = abs(level);
+  level = fabsf(level);
   if (ledBarUse) {
     ledBarClear();
-    uint8_t fullLedCnt = (uint8_t)(level * LEDBAR_COUNT);
+    uint8_t fullLedCnt = min((uint8_t)(level * LEDBAR_COUNT), (uint8_t)(LEDBAR_COUNT - 1));
     for (uint8_t i = 0; i < fullLedCnt; i++) ledLevel[i] = LED_FULL;
     // set brightness for most significant lit led
     ledBrightness(fullLedCnt, (LEDBAR_COUNT * level) - fullLedCnt); 
@@ -710,19 +634,174 @@ static void prepLedBar() {
   } else ledBarUse = false;
 }
 
-/**********************************************/
+
+/****************************** GNSS **********************************/
+
+int gnssRxdPin = -1;  // ESP32 RX <- GNSS module TX
+int gnssTxdPin = -1;  // ESP32 TX -> GNSS module RX
+
+#if INCLUDE_GNSS
+
+static const float GEOFENCE_RADIUS_M = 10.0f;   //// change to be config item
+
+#if __has_include("../libraries/SparkFun_u-blox_GNSS_v4/src/SparkFun_u-blox_GNSS_v4.h")
+#include <SparkFun_u-blox_GNSS_v4.h>
+
+SFE_UBLOX_GNSS myGNSS;
+static const unsigned long GNSS_BAUD = 38400;
+static const unsigned long GNSS_NEW_BAUD = 115200;
+static bool gnssOk = false; 
+static float moveData[4] = {0};
+static const float GEOFENCE_HOME_ACCURACY_M = 5.0f;  // set RTH home if sufficiently accurate fix
+
+static bool setupGNSS() {
+  // GNSS prep using UART0
+  if (gnssRxdPin != gnssTxdPin) {
+    // first try connecting at default baud rate
+    delay(100);
+    monitorOpen = false;
+    Serial.begin(GNSS_BAUD, SERIAL_8N1, gnssRxdPin, gnssTxdPin);  // New QUESCAN M10Q starts at 38400 baud
+    if (myGNSS.begin(Serial) == true) {
+      myGNSS.setSerialRate(GNSS_NEW_BAUD, COM_PORT_UART1, VAL_LAYER_FLASH);  // one off override M10Q default
+      myGNSS.softwareResetGNSSOnly();  // Restart the GNSS to apply the baud changes
+      delay(100);
+    }
+    // Connect to the GNSS module using UART at expected rate
+    Serial.begin(GNSS_NEW_BAUD, SERIAL_8N1, gnssRxdPin, gnssTxdPin);
+    for (int i = 0; i < 5; i++) {
+      delay(1000);
+      if (myGNSS.begin(Serial) == true) {
+        gnssOk = true;
+        break;
+      }
+    }
+    if (gnssOk) {
+      myGNSS.setNavigationFrequency(5);  // 5Hz - max for multi constellations
+      myGNSS.softwareResetGNSSOnly();
+      delay(100);
+
+      myGNSS.setUART1Output(COM_TYPE_UBX);  // only need UBX out, not NMEA chatter (GNSS module Uart port)
+      myGNSS.setLNAMode(SFE_UBLOX_LNA_MODE_LOWGAIN);
+      myGNSS.setDynamicModel((dynModel)DYN_MODEL_AIRBORNE1g);  // best nodel for low speed drone
+      // enable constellation types
+      myGNSS.enableGNSS(true, (sfe_ublox_gnss_ids_e)UBLOX_CFG_SIGNAL_GPS_ENA);   // GPS
+      myGNSS.enableGNSS(true, (sfe_ublox_gnss_ids_e)UBLOX_CFG_SIGNAL_GLO_ENA);   // Glonass
+      myGNSS.enableGNSS(true, (sfe_ublox_gnss_ids_e)UBLOX_CFG_SIGNAL_GAL_ENA);   // Galileo
+      myGNSS.enableGNSS(true, (sfe_ublox_gnss_ids_e)UBLOX_CFG_SIGNAL_BDS_ENA);   // BeiDou
+      myGNSS.enableGNSS(true, (sfe_ublox_gnss_ids_e)UBLOX_CFG_SIGNAL_SBAS_ENA);  // Japan
+      myGNSS.enableGNSS(true, (sfe_ublox_gnss_ids_e)UBLOX_CFG_SIGNAL_QZSS_ENA);  // Japan
+
+      myGNSS.setAutoUBX("NAV", "PVT");  // library parses position in the background
+      LOG_INF("u-blox GNSS connected");
+
+      // Geofence is configured once there is a good fix - in updateGeofence()
+
+    } else {
+      // Not a halt like other sensors: GPS is required for geofencing,
+      // but not for a slow indoor/backyard flight
+      monitorOpen = true;
+      LOG_WRN("u-blox GNSS not detected on UART - check wiring/baud. Continue without geofence");
+    }
+  } else LOG_WRN("GNSS UART pins not defined");
+  return gnssOk;
+}
+
+float* getGNSSdata() {
+  // other useful info such as:
+  //  getAltitudeMSL()
+  //  getPDOP()
+  //  getSIV()
+  return moveData;
+}
+
+bool updateGNSS() {
+  if (!gnssOk) return false;
+  if (myGNSS.getGnssFixOk()) {  // wait for 3D fix
+    if (myGNSS.getNAVPVT()) {   // data available
+      //latLon is global array
+      latLon[1] = myGNSS.getLatitude();  // degrees * 1e-7
+      latLon[1] = myGNSS.getLongitude();
+      moveData[0] = myGNSS.getHeading(); 
+      moveData[1] = myGNSS.getGroundSpeed(); // in mm/s
+      moveData[3] = myGNSS.getHorizontalAccEst() / 1000; // in meters
+      if (moveData[3] < GEOFENCE_HOME_ACCURACY_M) return true;
+    }
+  }
+  return false; // no fix or inaccurate fix
+}
+
+// Captures "home" from the first sufficiently-accurate fix, arms the module's
+// own hardware geofence around it, then just reads back the breach state each
+// call afterward (the geofence math runs on the GNSS chip itself, not here).
+bool checkGeofence(bool isArmed) {
+  if (!gnssOk) return false;
+  if (!isArmed) {
+    // set RTH location
+    myGNSS.addGeofence(latLon[0], latLon[1], (uint32_t)GEOFENCE_RADIUS_M);
+    return true;
+  } else {
+    // check if inside geofence
+    geofenceState state;
+    // states: 0=unknown, 1=inside, 2=outside
+    if (myGNSS.getGeofenceState(state)) return (state.combState == 2);
+  }
+  return false;
+}
+
+#else
+#error "Need to install SparkFun_u-blox_GNSS_v4 library"
+#endif
+
+#else
+static void setupGNSS() {} // dummy
+#endif  // INCLUDE_GNSS
+
+/************************ remote peripherals ************************/
+
+#if INCLUDE_UART 
+
+static void uartSend(const char cmd, int controlVal, bool cmdOnly) {
+#if INCLUDE_UART
+  if (useUart) {
+    // send peripheral command over uart
+    uint8_t payload[5];
+    memcpy(payload, &cmd, 1);
+    memcpy(payload + 1, &controlVal, 4);
+    uint8_t payloadLen = cmdOnly ? 1 : 5;
+    if (!uartTxPayload(payload, payloadLen)) LOG_WRN("Failed to send cmd %c over UART", cmd);
+  }
+#endif
+}
+
+void auxPeriphSend(const char cmd, int controlVal, bool cmdOnly) {
+  // client send peripheral request to aux
+#ifndef AUXILIARY
+  uartSend(cmd, controlVal, cmdOnly);
+#endif
+}
+
+void auxPeriphResponse(const char cmd, int controlVal) {
+  // aux send peripheral response to client
+#ifdef AUXILIARY
+  uartSend(cmd, controlVal, false);
+#endif
+}
+
+#endif // INCLUDE_UART
+
+/************************* initialise *************************/
 
 void prepPeripherals() {
-  // initial setup of each peripheral on client or extender
+  // initial setup of each peripheral on client or auxiliary
   setupADC();
   setupBatt();
-  setupLamp();
   prepPIR();
   prepTemperature();
-  prepServos();  
+  prepServos();
   prepJoystick();
   prepStepper();
   prepLedBar();
+  setupGNSS();
   debugMemory("prepPeripherals");
 }
 

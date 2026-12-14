@@ -1,603 +1,38 @@
 
-// General utilities not specific to this app to support:
-// - wifi / ethernet
-// - NTP
-// - remote logging
-// - base64 encoding
-// - device sleep
+// General utilities to support:
+// - NTP and time
+// - base64 / URl encoding
+// - device startup & sleep
+// - string functions
+// - LED handler
 //
-// s60sc 2021, 2023, 2025
+// s60sc 2021, 2023, 2025, 2026
 // some functions based on code contributed by gemi254
 
 #include "appGlobals.h"
 
-bool dbgVerbose = false;
-bool timeSynchronized = false;
-bool monitorOpen = true;
-bool dataFilesChecked = false;
-// allow any startup failures to be reported via browser for remote devices
-char startupFailure[SF_LEN] = {0};
 size_t alertBufferSize = 0;
 size_t maxAlertBuffSize = 32 * 1024;
 byte* alertBuffer = NULL; // buffer for telegram / smtp alert image
-RTC_NOINIT_ATTR uint32_t crashLoop;
-RTC_NOINIT_ATTR char brownoutStatus;
-static void initBrownout(void);
-static void printPartitionTable();
-int wakePin; // if wakeUse is true
+int wakePin = -1; // if wakeUse is true
 int wakeLevel; // if wakeUse is true
 bool wakeUse = false; // true to allow app to sleep and wake
 char* jsonBuff = NULL;
-char portFwd[6] = "";
-UBaseType_t HEAP_MEM; // allow some task stacks to use psram if available
+UBaseType_t STACK_MEM; // allow some task stacks to use psram if available
+RTC_DATA_ATTR uint32_t remainingSeconds = 0;
+RTC_NOINIT_ATTR char brownoutStatus;
+uint32_t deepSleepTimer = 0;
+TaskHandle_t statusCheckHandle = NULL;
 
-/************************** Network (WiFi/Ethernet) **************************/
+#define xstr(s) str(s)
+#define str(s) #s
+const char* storageType = xstr(STORAGE);
 
-#include <esp_task_wdt.h>
- 
-/** Do not hard code anything below here unless you know what you are doing **/
-/** Use the web interface to configure wifi settings **/
-
-char hostName[MAX_HOST_LEN] = ""; // Default Host name
-char ST_SSID[MAX_HOST_LEN]  = ""; //Default router ssid
-char ST_Pass[MAX_PWD_LEN] = ""; //Default router passd
-
-// leave following blank for dhcp
-char ST_ip[MAX_IP_LEN]  = ""; // Static IP
-char ST_sn[MAX_IP_LEN]  = ""; // subnet normally 255.255.255.0
-char ST_gw[MAX_IP_LEN]  = ""; // gateway to internet, normally router IP
-char ST_ns1[MAX_IP_LEN] = ""; // DNS Server, can be router IP (needed for SNTP)
-char ST_ns2[MAX_IP_LEN] = ""; // alternative DNS Server, can be blank
-
-// Access point Config Portal SSID and Pass
-char AP_SSID[MAX_HOST_LEN] = "";
-char AP_Pass[MAX_PWD_LEN] = "";
-char AP_ip[MAX_IP_LEN]  = ""; // Leave blank to use 192.168.4.1
-char AP_sn[MAX_IP_LEN]  = "";
-char AP_gw[MAX_IP_LEN]  = "";
-
-// SPI pins for Ethernet
-int ethCS = -1; // W5500 chip select / LAN8720 MDC
-int ethInt = -1; // W5500 interrupt / LAN8720 MDIO
-int ethRst = -1; // W5500 reset / LAN8720 POWER
-int ethSclk = -1; // W5500 SPI clock / LAN8720 CLOCK
-int ethMiso = -1; // W5500 SPI data pin
-int ethMosi = -1; // W5500 SPI data pin
-
-// basic HTTP Authentication access to web page
-char Auth_Name[MAX_HOST_LEN] = ""; 
-char Auth_Pass[MAX_PWD_LEN] = "";
-
-int responseTimeoutSecs = 10; // time to wait for FTP or SMTP response
-bool allowAP = true;  // set to true to allow AP to startup if cannot connect to STA (router)
-uint32_t wifiTimeoutSecs = 30; // how often to check wifi status
-static bool APstarted = false;
-esp_ping_handle_t pingHandle = NULL;
-bool usePing = true;
-
-static void startPing();
-static void printGpioInfo();
-static void boardInfo();
-
-int netMode = 0; // 0=WiFi only, 1=Ethernet only, 2=Ethernet+AP
-
-// LAN8720
-#define ETH_PHY_ADDR  0 
-#define ETH_CLK_MODE  ETH_CLOCK_GPIO0_IN // external clock from crystal oscillator
-
-static void setupMdnsHost() {  
-  // set up MDNS service 
-  char mdnsName[MAX_IP_LEN]; // max mdns host name length
-  snprintf(mdnsName, MAX_IP_LEN, "%.*s", MAX_IP_LEN - 1, hostName);
-  if (MDNS.begin(mdnsName)) {
-    // Add service to MDNS
-    useHttps ? MDNS.addService("https", "tcp", HTTPS_PORT) : MDNS.addService("http", "tcp", HTTP_PORT);
-    MDNS.addService("ws", "udp", 83);
-    MDNS.addService("ftp", "tcp", 21);    
-    LOG_INF("mDNS service: http%s://%s.local", useHttps ? "s" : "", mdnsName);
-  } else LOG_WRN("mDNS host: %s Failed", mdnsName);
-  debugMemory("setupMdnsHost");
-}
-
-static const char* wifiStatusStr(wl_status_t wlStat) {
-  switch (wlStat) {
-    case WL_NO_SHIELD: return "wifi not initialised";
-    case WL_IDLE_STATUS: return "WL_IDLE_STATUS";
-    case WL_NO_SSID_AVAIL: return "not available, use AP";
-    case WL_SCAN_COMPLETED: return "WL_SCAN_COMPLETED";
-    case WL_CONNECTED: return "WL_CONNECTED";
-    case WL_CONNECT_FAILED: return "WL_CONNECT_FAILED";
-    case WL_CONNECTION_LOST: return "WL_CONNECTION_LOST";
-    case WL_DISCONNECTED: return "unable to connect";  
-    case WL_STOPPED: return "wifi stopped";
-    default: return "Invalid WiFi.status";
-  }
-}
-
-const char* getEncType(int ssidIndex) {
-  switch (WiFi.encryptionType(ssidIndex)) {
-    case (WIFI_AUTH_OPEN): return "Open";
-    case (WIFI_AUTH_WEP): return "WEP";
-    case (WIFI_AUTH_WPA_PSK): return "WPA_PSK";
-    case (WIFI_AUTH_WPA2_PSK): return "WPA2_PSK";
-    case (WIFI_AUTH_WPA_WPA2_PSK): return "WPA_WPA2_PSK";
-    case (WIFI_AUTH_WPA2_ENTERPRISE): return "WPA2_ENTERPRISE";
-    case (WIFI_AUTH_MAX): return "AUTH_MAX";
-    default: return "Not listed";
-  }
-}
-
-static void onNetEvent(arduino_event_id_t event, arduino_event_info_t info) {
-  // callback to report on network events
-  switch (event) {
-    case ARDUINO_EVENT_WIFI_READY: break;
-    case ARDUINO_EVENT_WIFI_SCAN_DONE: break;
-    case ARDUINO_EVENT_WIFI_STA_START: LOG_INF("Wifi Station started, connecting to: %s", ST_SSID); break;
-    case ARDUINO_EVENT_WIFI_STA_STOP: LOG_INF("Wifi Station stopped %s", ST_SSID); break;
-    case ARDUINO_EVENT_WIFI_AP_START: {
-      if (strlen(AP_SSID) && !strcmp(WiFi.AP.SSID().c_str(), AP_SSID)) {
-        LOG_INF("Wifi AP SSID: %s started, use 'http%s://%s' to connect", WiFi.AP.SSID().c_str(), useHttps ? "s" : "", WiFi.AP.localIP().toString().c_str());
-        APstarted = true;
-      }
-      break;
-    }
-    case ARDUINO_EVENT_WIFI_AP_STOP: {
-      if (!strcmp(WiFi.AP.SSID().c_str(), AP_SSID)) {
-        LOG_INF("Wifi AP stopped: %s", AP_SSID);
-        APstarted = false;
-      }
-      break;
-    }
-    case ARDUINO_EVENT_WIFI_STA_GOT_IP: LOG_INF("Wifi Station IP, use '%s://%s' to connect", useHttps ? "https" : "http", WiFi.STA.localIP().toString().c_str()); break;
-    case ARDUINO_EVENT_WIFI_STA_LOST_IP: LOG_INF("Wifi Station lost IP"); break;
-    case ARDUINO_EVENT_WIFI_AP_STAIPASSIGNED: break;
-    case ARDUINO_EVENT_WIFI_STA_CONNECTED: LOG_INF("WiFi Station connection to %s, using hostname: %s", ST_SSID, hostName); break;
-    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: LOG_INF("WiFi Station disconnected"); break;
-    case ARDUINO_EVENT_WIFI_AP_STACONNECTED: LOG_INF("WiFi AP client connection"); break;
-    case ARDUINO_EVENT_WIFI_AP_STADISCONNECTED: LOG_INF("WiFi AP client disconnection"); break;
-    case ARDUINO_EVENT_WIFI_AP_PROBEREQRECVED: break;
-    case ARDUINO_EVENT_WIFI_AP_GOT_IP6: LOG_INF("AP interface V6 IP addr is preferred"); break;
-    case ARDUINO_EVENT_WIFI_STA_GOT_IP6: LOG_INF("Station interface V6 IP addr is preferred"); break;
-
-    case ARDUINO_EVENT_ETH_START: LOG_INF("Ethernet started, speed %uMHz", ETH.linkSpeed()); break;
-    case ARDUINO_EVENT_ETH_CONNECTED: LOG_INF("Ethernet connected, MAC: %s", ETH.macAddress().c_str()); break;
-    case ARDUINO_EVENT_ETH_STOP: LOG_INF("Ethernet Stopped"); break;
-    case ARDUINO_EVENT_ETH_GOT_IP: {
-      LOG_INF("Ethernet IP, use '%s://%s' to connect", useHttps ? "https" : "http", ETH.localIP().toString().c_str()); 
-      if (netMode == 2) WiFi.AP.enableNAPT(true);
-      break;
-    }
-    case ARDUINO_EVENT_ETH_DISCONNECTED: {
-      LOG_INF("Ethernet disconnected");
-      if (netMode == 2) WiFi.AP.enableNAPT(false);
-      break;
-    }
-    case ARDUINO_EVENT_ETH_LOST_IP: {
-      LOG_INF("Ethernet lost IP");
-      if (netMode == 2) WiFi.AP.enableNAPT(false);
-      break;
-    }
-    default: LOG_WRN("Unhandled network event %d", event); break;
-  }
-}
-
-static void setWifiAP() {
-  if (!APstarted) {
-    WiFi.AP.begin();
-    // Set access point with static ip if provided
-    if (strlen(AP_ip) > 1) {
-      LOG_INF("Set AP static IP :%s, %s, %s", AP_ip, AP_gw, AP_sn);  
-      IPAddress _ip, _gw, _sn, _ns1, _ns2;
-      _ip.fromString(AP_ip);
-      _gw.fromString(AP_gw);
-      _sn.fromString(AP_sn);
-      // set static ip
-      WiFi.AP.config(_ip, _gw, _sn);
-    } 
-    WiFi.AP.create(AP_SSID, AP_Pass);
-    debugMemory("setWifiAP");
-  }
-}
-
-static void setWifiSTA() {
-  // set station with static ip if provided
-  if (strlen(ST_ip) > 1) {
-    IPAddress _ip, _gw, _sn, _ns1, _ns2;
-    if (!_ip.fromString(ST_ip)) LOG_WRN("Failed to parse IP: %s", ST_ip);
-    else {
-      _ip.fromString(ST_ip);
-      _gw.fromString(ST_gw);
-      _sn.fromString(ST_sn);
-      _ns1.fromString(ST_ns1);
-      _ns2.fromString(ST_ns2);
-      // set static ip
-      WiFi.STA.config(_ip, _gw, _sn, _ns1); // need DNS for SNTP
-      LOG_INF("Wifi Station set static IP");
-    } 
-  } else LOG_INF("Wifi Station IP from DHCP");
-  WiFi.STA.enableIPv6(USE_IP6); 
-  WiFi.STA.begin();
-  WiFi.STA.connect(ST_SSID, ST_Pass);
-  debugMemory("setWifiSTA");
-}
-
-static void predefEthPins() {
-  // set board specific pins if defined
-#if defined(ETH_CS)
-  char ethPin[3];
-  sprintf(ethPin, "%d", ETH_CS);
-  updateStatus("ethCS", ethPin);
-  sprintf(ethPin, "%d", ETH_INT);
-  updateStatus("ethInt", ethPin);
-  sprintf(ethPin, "%d", ETH_RST);
-  updateStatus("ethRst", ethPin);
-  sprintf(ethPin, "%d", ETH_SCLK);
-  updateStatus("ethSclk", ethPin);
-  sprintf(ethPin, "%d", ETH_MISO);
-  updateStatus("ethMiso", ethPin);
-  sprintf(ethPin, "%d", ETH_MOSI);
-  updateStatus("ethMosi", ethPin);
-#endif
-}
-
-static bool startEth() {
-  // Initialize Ethernet (W5500) via SPI, only viable on ESP32-S3 board
-  // Internal on ESP32-S3-ETH board, or use separate external board
-  if (ethCS != -1) {
-    ETH.end();
-#if CONFIG_IDF_TARGET_ESP32S3
-    if (!ETH.begin(ETH_PHY_W5500,
-                   ETH_PHY_ADDR_AUTO,
-                   ethCS,
-                   ethInt,
-                   ethRst,
-                   SPI2_HOST,
-                   ethSclk,
-                   ethMiso,
-                   ethMosi,
-                   ETH_PHY_SPI_FREQ_MHZ)) { 
-      LOG_WRN("Ethernet W5500 init failed");
-      return false;
-    }
-#endif
-#if CONFIG_IDF_TARGET_ESP32
- #ifdef ISCAM
-    LOG_WRN("Insufficient pins for Ethernet on ESP32");
-    netMode = 0;
-    return false;
- #else
-    // RMII uses predefined pins 19, 21, 22, 25, 26, 27
-    if (!ETH.begin(ETH_PHY_LAN8720,
-                   ETH_PHY_ADDR,
-                   ethCS,  // LAN8720 MDC 
-                   ethInt, // LAN8720 MDIO
-                   ethRst, // LAN8720 POWER
-                   ETH_CLK_MODE)) { 
-      LOG_WRN("Ethernet LAN8720 init failed");
-      return false;
-    }
- #endif
-#endif
-
-    // Apply static IP to Ethernet if configured in existing fields
-    if (strlen(ST_ip) > 1) {
-      IPAddress _ip, _gw, _sn, _ns1, _ns2;
-      if (_ip.fromString(ST_ip)) {
-        _gw.fromString(ST_gw);
-        _sn.fromString(ST_sn);
-        _ns1.fromString(ST_ns1);
-        _ns2.fromString(ST_ns2);
-        ETH.config(_ip, _gw, _sn, _ns1, _ns2);
-        LOG_INF("Ethernet set static IP");
-      } else LOG_WRN("Failed to parse Ethernet static IP: %s", ST_ip);
-    }
-  } else {
-    LOG_WRN("Ethernet pins not defined");
-    return false;
-  }
-
-  // wait for link and DHCP or static assignment
-  uint32_t startAttemptTime = millis();
-  while (!ETH.linkUp() && millis() - startAttemptTime < 8000) delay(100);
-  if (!ETH.linkUp()) LOG_WRN("Ethernet link not up");
-  startAttemptTime = millis();
-  while (!ETH.localIP() && millis() - startAttemptTime < 8000) delay(100);
-  if (!ETH.localIP()) LOG_WRN("Ethernet no IP yet");
-  setupMdnsHost();
-  if (pingHandle == NULL) startPing();
-  return ETH.linkUp();
-}
-
-static bool startWifi(bool firstcall = true) {
-  // start wifi station (and wifi AP if allowed or station not defined)
-  if (firstcall) {
-    WiFi.mode(WIFI_AP_STA);
-    WiFi.persistent(false); // prevent the flash storage WiFi credentials
-    WiFi.STA.setAutoReconnect(false); // Set whether module will attempt to reconnect to an access point in case it is disconnected
-    WiFi.AP.clear();
-    WiFi.AP.end(); // kill rogue AP on startup
-    WiFi.STA.setHostname(hostName);
-    delay(100);
-  }
-  
-  wl_status_t wlStat = WL_NO_SSID_AVAIL;
-  if (netMode == 0) {
-    // connect to Wifi station
-    setWifiSTA();
-    uint32_t startAttemptTime = millis();
-    // Stop trying on failure timeout, will try to reconnect later by ping
-    wlStat = WL_NO_SSID_AVAIL;
-    if (strlen(ST_SSID)) {
-      while (wlStat = WiFi.STA.status(), wlStat != WL_CONNECTED && millis() - startAttemptTime < 5000)  {
-        logPrint(".");
-        delay(500);
-      }
-    }
-    // show stats of requested SSID
-    int numNetworks = WiFi.scanNetworks();
-    for (int i=0; i < numNetworks; i++) {
-      if (!strcmp(WiFi.SSID(i).c_str(), ST_SSID))
-        LOG_INF("Wifi stats for %s - signal strength: %d dBm; Encryption: %s; channel: %u",  ST_SSID, WiFi.RSSI(i), getEncType(i), WiFi.channel(i));
-    }
-    if (wlStat != WL_CONNECTED) LOG_WRN("SSID %s not connected %s", ST_SSID, wifiStatusStr(wlStat));
-  }
-  
-  if (wlStat == WL_NO_SSID_AVAIL || allowAP) setWifiAP(); // AP allowed if no Station SSID eg on first time use 
-#if CONFIG_IDF_TARGET_ESP32S3
-  if (netMode == 0) setupMdnsHost(); // not on ESP32 as uses 6k of heap
-#endif
-  if (pingHandle == NULL) startPing();
-  return wlStat == WL_CONNECTED ? true : false;
-}
-
-bool startNetwork(bool firstcall) {
-  // start WiFi, Ethernet, Eth+AP by config
-  Network.onEvent(onNetEvent);
-  predefEthPins();
-  if (netMode > 0) {
-    // Ethernet or Eth+AP
-    if (startEth()) {
-      if (netMode == 1) {
-        // Quiet mode: stop WiFi/BLE radios for RF silence
-        WiFi.mode(WIFI_OFF);
-#ifdef APP_BT_ENABLED
-        if (btStarted()) btStop();
-#endif
-        return true;
-      }
-    } else {
-      LOG_WRN("Ethernet start failed, falling back to WiFi");
-      ETH.end();
-      WiFi.AP.enableNAPT(false);
-      netMode = 0;
-    }
-  }
-  // Wifi only / Eth fail / Eth + AP
-  if (netMode == 2) {
-    WiFi.AP.enableNAPT(true);
-    allowAP = true;
-  }
-  return startWifi(firstcall);
-}
-
-IPAddress netLocalIP() { return (netMode > 0) ? ETH.localIP() : WiFi.STA.localIP(); }
-IPAddress netGatewayIP() { return (netMode > 0) ? ETH.gatewayIP() : WiFi.STA.gatewayIP(); }
-String netMacAddress() { return (netMode > 0) ? ETH.macAddress().c_str() : WiFi.STA.macAddress().c_str(); }
-int netRSSI() { return (netMode == 1) ? 0 : WiFi.STA.RSSI(); }
-bool netIsConnected() { return (netMode > 0) ? (ETH.linkUp() && ETH.localIP()) : (WiFi.STA.status() == WL_CONNECTED); }
-
-void resetWatchDog(int wdIndex, uint32_t wdTimeout) {
-  // customised watchdogs for particular tasks
-  // ping task (0) used as watchdog in case of esp freeze
-  static bool watchDogStarted[4] = {false, false, false, false};
-  if (watchDogStarted[wdIndex]) esp_task_wdt_reset();
-  else {
-    // setup watchdog on first call
-    esp_task_wdt_deinit(); 
-    esp_task_wdt_config_t twdt_config = {
-      .timeout_ms = wdTimeout,
-      .idle_core_mask = (1 << portNUM_PROCESSORS) - 1,
-      .trigger_panic = true, // panic abort on watchdog alert (contains wdt_isr)
-    };
-    esp_task_wdt_init(&twdt_config);
-    esp_task_wdt_add(NULL);
-    if (esp_task_wdt_status(NULL) == ESP_OK) {
-      watchDogStarted[wdIndex] = true;
-      esp_task_wdt_reset();
-      LOG_INF("WatchDog started for task: %s", pcTaskGetName(NULL));
-    } else LOG_ERR("WatchDog failed to start for task: %s ", pcTaskGetName(NULL));
-  }
-}
-
-static void statusCheck() {
-  // regular status checks
-  doAppPing();
-  if (!timeSynchronized) getLocalNTP();
-  if (!dataFilesChecked) dataFilesChecked = checkDataFiles();
-#if INCLUDE_MQTT
-  if (mqtt_active) startMqttClient();
-#endif
-}
-
-void resetCrashLoop() {
-  crashLoop = 0;
-}
-
-static void pingSuccess(esp_ping_handle_t hdl, void *args) {
-  //uint32_t elapsed_time;
-  //esp_ping_get_profile(hdl, ESP_PING_PROF_TIMEGAP, &elapsed_time, sizeof(elapsed_time));
-  if (DEBUG_MEM) {
-    static uint32_t minStack = UINT32_MAX;
-    uint32_t freeStack = (uint32_t)uxTaskGetStackHighWaterMark(NULL);
-    if (freeStack < minStack) {
-      minStack = freeStack;
-      if (freeStack < MIN_STACK_FREE) LOG_WRN("Task ping stack space only: %u", freeStack);
-      else LOG_INF("Task ping stack space reduced to: %u", freeStack);
-    }
-  }
-  resetWatchDog(0, wifiTimeoutSecs * 1000 * 2);
-  if (dataFilesChecked) resetCrashLoop();
-  statusCheck();
-}
-
-static void pingTimeout(esp_ping_handle_t hdl, void *args) {
-  // a ping check is used because esp may maintain a connection to gateway which may be unuseable, which is detected by ping failure
-  // but some routers may not respond to ping - https://github.com/s60sc/ESP32-CAM_MJPEG2SD/issues/221
-  // so setting usePing to false ignores ping failure if connection still present
-  resetWatchDog(0, wifiTimeoutSecs * 1000 * 2);
-  if (netMode > 0) {
-    if (usePing) {
-      LOG_WRN("Failed to ping gateway, restart ethernet ...");
-      startNetwork(false);
-    } else {
-      if (netIsConnected()) statusCheck();
-      else {
-        LOG_WRN("Disconnected, restart ethernet ...");
-        startNetwork(false);
-      }
-    }
-  } else {
-    if (strlen(ST_SSID)) {
-      wl_status_t wStat = WiFi.STA.status();
-      if (wStat != WL_NO_SSID_AVAIL && wStat != WL_NO_SHIELD) {
-        if (usePing) {
-          LOG_WRN("Failed to ping gateway, restart wifi ...");
-          startWifi(false);
-        } else {
-          if (wStat == WL_CONNECTED) statusCheck();
-          else {
-            LOG_WRN("Disconnected, restart wifi ...");
-            startWifi(false);
-          }
-        }
-      }
-    }
-  }
-}
-
-static void startPing() {
-  IPAddress ipAddr = netGatewayIP();
-  if (!ipAddr) return; // don't start ping until gateway is known
-  ip_addr_t pingDest; 
-  IP_ADDR4(&pingDest, ipAddr[0], ipAddr[1], ipAddr[2], ipAddr[3]);
-  esp_ping_config_t pingConfig = ESP_PING_DEFAULT_CONFIG();
-  pingConfig.target_addr = pingDest;  
-  pingConfig.count = ESP_PING_COUNT_INFINITE;
-  pingConfig.interval_ms = wifiTimeoutSecs * 1000;
-  pingConfig.timeout_ms = 5000;
-  pingConfig.task_stack_size = PING_STACK_SIZE;
-  pingConfig.task_prio = 1;
-  // set ping task callback functions 
-  esp_ping_callbacks_t cbs;
-  cbs.on_ping_success = pingSuccess;
-  cbs.on_ping_timeout = pingTimeout;
-  cbs.on_ping_end = NULL; 
-  cbs.cb_args = NULL;
-  esp_ping_new_session(&pingConfig, &cbs, &pingHandle);
-  esp_ping_start(pingHandle);
-  LOG_INF("Started ping monitoring - %s", usePing ? "On" : "Off");
-  debugMemory("startPing");
-}
-
-void stopPing() {
-  if (pingHandle != NULL) {
-    esp_ping_stop(pingHandle);
-    esp_ping_delete_session(pingHandle);
-    pingHandle = NULL;
-  }
-}
-
-#define EXT_IP_HOST "api.ipify.org"
-char extIP[MAX_IP_LEN] = "Not assigned"; // router external IP
-bool doGetExtIP = true;
-
-void getExtIP() {
-  // Get external IP address
-  if (doGetExtIP) { 
-    NetworkClientSecure hclient;
-    if (remoteServerConnect(hclient, EXT_IP_HOST, HTTPS_PORT, "", GETEXTIP)) {
-      HTTPClient https;
-      int httpCode = HTTP_CODE_NOT_FOUND;
-      if (https.begin(hclient, EXT_IP_HOST, HTTPS_PORT, "/", true)) {
-        char newExtIp[MAX_IP_LEN] = "";
-        httpCode = https.GET();
-        if (httpCode == HTTP_CODE_OK) {
-          strncpy(newExtIp, https.getString().c_str(), sizeof(newExtIp) - 1);  
-          if (strcmp(newExtIp, extIP)) {
-            // external IP changed
-            strncpy(extIP, newExtIp, sizeof(extIP) - 1);
-            updateStatus("extIP", extIP);
-            updateStatus("save", "0");
-            externalAlert("External IP changed", extIP);
-          } else LOG_INF("External IP: %s", extIP);
-        } else LOG_WRN("External IP request failed, error: %s", https.errorToString(httpCode).c_str());    
-        if (httpCode != HTTP_CODE_OK) doGetExtIP = false;
-        https.end();     
-      }
-      remoteServerClose(hclient);
-    }
-  }
-}
-
-/************** generic NetworkClientSecure functions ******************/
-
-static uint8_t failCounts[REMFAILCNT] = {0};
-
-void remoteServerClose(NetworkClientSecure& sclient) {
-  if (sclient.available()) sclient.clear();
-  if (sclient.connected()) sclient.stop();
-}
-
-bool remoteServerConnect(NetworkClientSecure& sclient, const char* serverName, uint16_t serverPort, const char* serverCert, uint8_t connIdx) {
-  // Connect to server if not already connected or previously disconnected
-  if (sclient.connected()) return true;
-  else {
-    if (failCounts[connIdx] >= MAX_FAIL) {
-      if (failCounts[connIdx] == MAX_FAIL) {
-        LOG_ERR("Abandon %s connection attempt until next rollover", serverName);
-        failCounts[connIdx] = MAX_FAIL + 1;
-      }
-    } else {
-      if (ESP.getFreeHeap() > TLS_HEAP) {
-        // not connected, so try for a period of time
-        if (useSecure && strlen(serverCert)) sclient.setCACert(serverCert);
-        else sclient.setInsecure(); // no cert check
-    
-        uint32_t startTime = millis();
-        while (!sclient.connected()) {
-          if (sclient.connect(serverName, serverPort)) break;
-          if (millis() - startTime > responseTimeoutSecs * 1000) break;
-          delay(2000);
-        }
-        if (sclient.connected()) {
-          failCounts[connIdx] = 0;
-          return true;
-        }
-        else {
-          // failed to connect in allocated time
-          // 'Memory allocation failed' indicates lack of heap space
-          // 'Generic error' can indicate DNS failure
-          char errBuf[100] = "Unknown server error";
-          int errNum = sclient.lastError(errBuf, sizeof(errBuf));
-          LOG_WRN("Timed out connecting to server: %s, Err: %d, %s", serverName, errNum, errBuf);
-        }
-      } else LOG_WRN("Insufficient heap %s for %s TLS session", fmtSize(ESP.getFreeHeap()), serverName);
-      failCounts[connIdx]++;
-    }
-  }
-  return false;
-}
-
-void remoteServerReset() {
-  // reset fail counts
-  for (uint8_t i = 0; i < REMFAILCNT; i++) failCounts[i] = 0;
-}
+static void initBrownout();
 
 /************************** NTP  **************************/
 
 // Needs to be a time zone string from: https://raw.githubusercontent.com/nayarsystems/posix_tz_db/master/zones.csv
-char timezone[FILE_NAME_LEN] = "GMT0";
-char ntpServer[MAX_HOST_LEN] = "pool.ntp.org";
 uint8_t alarmHour = 1;
 
 time_t getEpoch() {
@@ -618,21 +53,6 @@ static void showLocalTime(const char* timeSrc) {
   char timeFormat[20];
   strftime(timeFormat, sizeof(timeFormat), "%d/%m/%Y %H:%M:%S", localtime(&currEpoch));
   LOG_INF("Got current time from %s: %s with tz: %s", timeSrc, timeFormat, timezone);
-  timeSynchronized = true;
-}
-
-bool getLocalNTP() {
-  // get current time from NTP server and apply to ESP32
-  LOG_INF("Using NTP server: %s", ntpServer);
-  configTzTime(timezone, ntpServer);
-  if (getEpoch() > 10000) {
-    showLocalTime("NTP");    
-    return true;
-  }
-  else {
-    LOG_WRN("Not yet synced with NTP");
-    return false;
-  }
 }
 
 void syncToBrowser(uint32_t browserUTC) {
@@ -673,7 +93,7 @@ static time_t setAlarm(uint8_t alarmHour) {
     timeinfo->tm_min = 0;
     timeinfo->tm_sec = 0;
     nextDay = 1;
-  } while (mktime(timeinfo) < getEpoch());
+  } while (mktime(timeinfo) < currEpoch);
   char inBuff[30];
   strftime(inBuff, sizeof(inBuff), "%d/%m/%Y %H:%M:%S", timeinfo);
   LOG_INF("Alarm scheduled at %s", inBuff);
@@ -685,11 +105,77 @@ bool checkAlarm() {
   // call from appPing() to check if daily alarm time at given hour has occurred
   static time_t rolloverEpoch = 0;
   if (timeSynchronized && getEpoch() >= rolloverEpoch) {
-    // alarm time reached
+    // alarm time reached, unless first call
+    bool notInit = (rolloverEpoch == 0) ? false : true;
     rolloverEpoch = setAlarm(alarmHour); // set next alarm time
-    return true;
+    return notInit;
   }
   return false;
+}
+
+/****************** weekly scheduled restart ******************/
+// restart c. 02:00 every Tuesday (local time per 'timezone' setting), to clear any
+// long term memory fragmentation. If NTP time is never obtained, falls back to a
+// restart 7 days after boot, based on millis() uptime.
+
+#define RESTART_WDAY 2 // struct tm tm_wday: 0=Sun, 1=Mon, 2=Tue, ...
+#define RESTART_HOUR 2 // 02:00
+#define MIN_RESTART_GAP_SECS (24UL * 60 * 60) // ignore a scheduled restart if the last one was more recent than this
+#define FALLBACK_UPTIME_MS (7UL * 24 * 60 * 60 * 1000UL) // 7 days, compared against millis() (wraps safely after c. 49.7 days)
+
+// last scheduled restart time (epoch secs), guarding against a runaway restart loop caused
+// eg by a miscalculated next-restart time. RTC_DATA_ATTR is reinitialised on ESP.restart()
+// (it only survives deep sleep wake), so RTC_NOINIT_ATTR + a magic number validity flag is
+// used instead, matching the messageLog/crashLoop pattern in utilsLog.cpp - this does mean it
+// contains random data on a genuine power up, which lastScheduledRestartValid guards against
+RTC_NOINIT_ATTR time_t lastScheduledRestartEpoch;
+RTC_NOINIT_ATTR uint32_t lastScheduledRestartValid;
+
+static time_t nextWeeklyRestartEpoch(time_t fromEpoch) {
+  // next occurrence of RESTART_WDAY at RESTART_HOUR:00:00, strictly after fromEpoch
+  struct tm timeinfo = *localtime(&fromEpoch);
+  int daysAhead = (RESTART_WDAY - timeinfo.tm_wday + 7) % 7;
+  timeinfo.tm_mday += daysAhead;
+  timeinfo.tm_hour = RESTART_HOUR;
+  timeinfo.tm_min = 0;
+  timeinfo.tm_sec = 0;
+  timeinfo.tm_isdst = -1;
+  time_t nextEpoch = mktime(&timeinfo);
+  if (nextEpoch <= fromEpoch) nextEpoch += 7UL * 24 * 60 * 60; // today is restart day but time already passed
+  return nextEpoch;
+}
+
+static void checkScheduledRestart() {
+  // call regularly (from statusCheckTask()) to trigger the weekly restart, or the NTP-unavailable fallback
+  static time_t nextRestartEpoch = 0;
+  static bool fallbackArmed = true;
+
+  if (timeSynchronized) {
+    time_t nowEpoch = getEpoch();
+    if (!nextRestartEpoch) {
+      nextRestartEpoch = nextWeeklyRestartEpoch(nowEpoch);
+      char inBuff[30];
+      strftime(inBuff, sizeof(inBuff), "%d/%m/%Y %H:%M:%S", localtime(&nextRestartEpoch));
+      LOG_INF("Next scheduled weekly restart due: %s", inBuff);
+    }
+    if (nowEpoch >= nextRestartEpoch) {
+      bool noPriorRestart = (lastScheduledRestartValid != MAGIC_NUM);
+      if (noPriorRestart || (nowEpoch - lastScheduledRestartEpoch) >= (time_t)MIN_RESTART_GAP_SECS) {
+        lastScheduledRestartEpoch = nowEpoch;
+        lastScheduledRestartValid = MAGIC_NUM;
+        LOG_ALT("Weekly scheduled restart due (Tuesday %02u:00 %s)", RESTART_HOUR, timezone);
+        doRestart("weekly scheduled restart");
+      } else {
+        LOG_WRN("Weekly scheduled restart due, but skipped as last restart was under 24 hrs ago");
+        nextRestartEpoch = nextWeeklyRestartEpoch(nowEpoch); // reschedule so this isn't retried every cycle
+      }
+    }
+  } else if (fallbackArmed && millis() >= FALLBACK_UPTIME_MS) {
+    // NTP time never obtained - fallback to uptime based restart
+    fallbackArmed = false; // guard re-entry until actual reboot occurs
+    LOG_ALT("Weekly scheduled restart fallback: 7 days uptime reached without NTP sync");
+    doRestart("uptime fallback restart (no NTP sync)");
+  }
 }
 
 /********************** misc functions ************************/
@@ -706,16 +192,6 @@ bool changeExtension(char* fileName, const char* newExt) {
   return (inNamePtr > 1) ? true : false;
 }
 
-void showProgress(const char* marker) {
-  // show progess as dots or supplied marker
-  static uint8_t dotCnt = 0;
-  logPrint(marker); // progress marker
-  if (++dotCnt >= DOT_MAX) {
-    dotCnt = 0;
-    logPrint("\n");
-  }
-}
-
 bool calcProgress(int progressVal, int totalVal, int percentReport, uint8_t &pcProgress) {
   // calculate percentage progress, only report back on percentReport boundary
   uint8_t percentage = (progressVal * 100) / totalVal;
@@ -729,14 +205,16 @@ bool urlEncode(const char* inVal, char* encoded, size_t maxSize) {
   int encodedLen = 0;
   char hexTable[] = "0123456789ABCDEF";
   while (*inVal) {
-    if (isalnum(*inVal) || strchr("$-_.+!*'(),:@~#", *inVal)) *encoded++ = *inVal;
-    else {
+    if (isalnum(*inVal) || strchr("$-_.+!*'(),:@~#", *inVal)) {
+      *encoded++ = *inVal;
+      encodedLen++;
+    } else {
       encodedLen += 3; 
-      if (encodedLen >= maxSize) return false;  // Buffer overflow
       *encoded++ = '%';
       *encoded++ = hexTable[(*inVal) >> 4];
       *encoded++ = hexTable[*inVal & 0xf];
     }
+    if (encodedLen >= maxSize) return false;  // Buffer overflow
     inVal++;
   }
   *encoded = 0;
@@ -744,16 +222,47 @@ bool urlEncode(const char* inVal, char* encoded, size_t maxSize) {
 }
 
 void urlDecode(char* inVal) {
-  // replace url encoded characters
-  std::string decodeVal(inVal); 
-  std::string replaceVal = decodeVal;
-  std::smatch match; 
-  while (regex_search(decodeVal, match, std::regex("(%)([0-9A-Fa-f]{2})"))) {
-    std::string s(1, static_cast<char>(std::strtoul(match.str(2).c_str(),nullptr,16))); // hex to ascii 
-    replaceVal = std::regex_replace(replaceVal, std::regex(match.str(0)), s);
-    decodeVal = match.suffix().str();
+  // Optimized: Precomputed constant-time lookup table (LUT) to eliminate generic bitwise
+  // and arithmetic operations in the hot loop, reducing CPU overhead during hex decoding.
+  static const uint8_t hexDecodeLUT[256] = {
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0,
+      0, 10, 11, 12, 13, 14, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 10, 11, 12, 13, 14, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  };
+
+  // replace url encoded characters in-place
+  char* readPtr = inVal;
+  char* writePtr = inVal;
+  while (*readPtr) {
+    if (*readPtr == '%' && isxdigit((unsigned char)readPtr[1]) && isxdigit((unsigned char)readPtr[2])) {
+      char h1 = readPtr[1];
+      char h2 = readPtr[2];
+      int v1 = hexDecodeLUT[(unsigned char)h1];
+      int v2 = hexDecodeLUT[(unsigned char)h2];
+      *writePtr++ = (char)((v1 << 4) | v2);
+      readPtr += 3;
+    } else if (*readPtr == '+') {
+      // + is encoded space in form data
+      *writePtr++ = ' ';
+      readPtr++;
+    } else {
+      *writePtr++ = *readPtr++;
+    }
   }
-  strcpy(inVal, replaceVal.c_str());
+  *writePtr = 0;
 }
 
 void listBuff (const uint8_t* b, size_t len) {
@@ -762,7 +271,7 @@ void listBuff (const uint8_t* b, size_t len) {
   else {
     for (size_t i = 0; i < len; i += 16) {
       int linelen = (len - i) < 16 ? (len - i) : 16;
-      for (size_t k = 0; k < linelen; k++) logPrint(" %02x", b[i+k]);
+      for (size_t k = 0; k < linelen; k++) LOG_RAW(" %02x", b[i+k]);
       puts(" ");
     }
   }
@@ -803,19 +312,21 @@ void replaceChar(char* s, char c, char r) {
   int reader = 0;
   while (s[reader]) {
     if (s[reader] == c) s[reader] = r;
-    reader++;       
+    reader++;
   }
 }
 
 char* fmtSize (uint64_t sizeVal) {
   // format size according to magnitude
-  // only one call per format string
-  static char returnStr[20];
-  if (sizeVal < 50 * 1024) sprintf(returnStr, "%llu bytes", sizeVal);
-  else if (sizeVal < ONEMEG) sprintf(returnStr, "%lluKB", sizeVal / 1024);
-  else if (sizeVal < ONEMEG * 1024) sprintf(returnStr, "%0.1fMB", (double)(sizeVal) / ONEMEG);
-  else sprintf(returnStr, "%0.1fGB", (double)(sizeVal) / (ONEMEG * 1024));
-  return returnStr;
+   // rotating buffer pool to support up to 4 calls per format string
+  static char returnStr[4][24];
+  static uint8_t idx = 0;
+  char* buf = returnStr[idx++ & 3];
+  if (sizeVal < 50 * 1024) snprintf(buf, sizeof(returnStr[0]), "%llu bytes", (unsigned long long)sizeVal);
+  else if (sizeVal < ONEMEG) snprintf(buf, sizeof(returnStr[0]), "%lluKB", (unsigned long long)(sizeVal / 1024));
+  else if (sizeVal < ONEMEG * 1024) snprintf(buf, sizeof(returnStr[0]), "%0.1fMB", (double)(sizeVal) / ONEMEG);
+  else snprintf(buf, sizeof(returnStr[0]), "%0.1fGB", (double)(sizeVal) / (ONEMEG * 1024));
+  return buf;
 }
 
 char* trim(char* str) {
@@ -863,22 +374,22 @@ void setupADC() {
 float smoothSensor(float latestVal, float smoothedVal, float alpha) {
   // simple Exponential Moving Average filter 
   // where alpha between 0.0 (max smooth) and 1.0 (no smooth)
-  return (latestVal * alpha) + smoothedVal * (1.0 - alpha);
+  return (latestVal * alpha) + smoothedVal * (1.0f - alpha);
 }
 
 // onboard chip temperature sensor
 #if CONFIG_IDF_TARGET_ESP32
 extern "C" {
-// Use internal on chip temperature sensor (if present)
+// Use internal on-chip temperature sensor (if present)
 uint8_t temprature_sens_read(); // sic
 }
-#elif CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32C3
+#elif CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32P4
 #include "driver/temperature_sensor.h"
 static temperature_sensor_handle_t temp_sensor = NULL;
 #endif
 
 static void prepInternalTemp() {
-#if CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S3
+#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32P4
   // setup internal sensor
   temperature_sensor_config_t temp_sensor_config = TEMPERATURE_SENSOR_CONFIG_DEFAULT(20, 100);
   temperature_sensor_install(&temp_sensor_config, &temp_sensor);
@@ -890,380 +401,384 @@ float readInternalTemp() {
   float intTemp = NULL_TEMP;
 #if CONFIG_IDF_TARGET_ESP32
   // convert on chip raw temperature in F to Celsius degrees
-  intTemp = (temprature_sens_read() - 32) / 1.8;  // value of 55 means not present
-#elif CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S3
+  intTemp = (temprature_sens_read() - 32) / 1.8f;  // value of 55 means not present
+#elif CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4
     temperature_sensor_get_celsius(temp_sensor, &intTemp); 
 #endif
   return intTemp;
 }
 
-/*********************** Remote loggging ***********************/
-/*
- * Log mode selection in user interface: 
- * false : log to serial / web monitor only
- * true  : also saves log on SD card. To download the log generated, either:
- *  - To view the log, press Show Log button on the browser
- * - To clear the log file contents, on log web page press Clear Log link
- */
- 
-#define MAX_OUT 200
-static va_list arglist;
-static char fmtBuf[MAX_OUT];
-static char outBuf[MAX_OUT];
-TaskHandle_t logHandle = NULL;
-static SemaphoreHandle_t logSemaphore = NULL;
-static SemaphoreHandle_t logMutex = NULL;
-static int logWait = 100; // ms
-bool useLogColors = false;  // true to colorise log messages (eg if using idf.py, but not arduino)
-
-#define WRITE_CACHE_CYCLE 5
-
-bool sdLog = false; // log to SD
-int logType = 0; // which log contents to display (0 : ram, 1 : sd)
-static FILE* log_remote_fp = NULL;
-static uint32_t counter_write = 0;
-
-// RAM memory based logging in RTC slow memory (cannot init)
-RTC_NOINIT_ATTR char messageLog[RAM_LOG_LEN];
-RTC_NOINIT_ATTR uint16_t mlogEnd;
-static RTC_NOINIT_ATTR uint32_t backtrace[60]; // backtrace addresses array
-static RTC_NOINIT_ATTR size_t btLen;
-static RTC_NOINIT_ATTR char btReason[50];
-static RTC_NOINIT_ATTR int btCore;
-static RTC_NOINIT_ATTR uint32_t haveTrace;
-
-static void ramLogClear() {
-  mlogEnd = 0;
-  memset(messageLog, 0, RAM_LOG_LEN);
-}
-  
-static void ramLogStore(size_t msgLen) {
-  // save log entry in ram buffer
-  if (mlogEnd + msgLen >= RAM_LOG_LEN) {
-    // log needs to roll around cyclic buffer
-    uint16_t firstPart = RAM_LOG_LEN - mlogEnd;
-    memcpy(messageLog + mlogEnd, outBuf, firstPart);
-    msgLen -= firstPart;
-    memcpy(messageLog, outBuf + firstPart, msgLen);
-    mlogEnd = 0;
-  } else memcpy(messageLog + mlogEnd, outBuf, msgLen);
-  mlogEnd += msgLen;
-}
-
-void flush_log(bool andClose) {
-  if (log_remote_fp != NULL) {
-    fsync(fileno(log_remote_fp));  
-    fflush(log_remote_fp);
-    if (andClose) {
-      LOG_INF("Closed SD file for logging");
-      fclose(log_remote_fp);
-      log_remote_fp = NULL;
-    } else delay(1000);
-  }  
-}
-
-static void remote_log_init_SD() {
-#if !CONFIG_IDF_TARGET_ESP32C3
-  STORAGE.mkdir(DATA_DIR);
-  // Open remote file
-  log_remote_fp = NULL;
-  log_remote_fp = fopen("/sdcard" LOG_FILE_PATH, "a");
-  if (log_remote_fp == NULL) {LOG_WRN("Failed to open SD log file %s", LOG_FILE_PATH);}
-  else {
-    logPrint(" \n");
-    LOG_INF("Opened SD file for logging");
-  }
-#endif
-}
-
-void reset_log() {
-  if (logType == 0) ramLogClear();
-  if (logType == 1) {
-    if (log_remote_fp != NULL) flush_log(true); // Close log file
-    STORAGE.remove(LOG_FILE_PATH);
-    remote_log_init_SD();
-  }
-  LOG_INF("Cleared %s log file", logType == 0 ? "RAM" : "SD"); 
-}
-
-void remote_log_init() {
-  // setup required log mode
-  if (sdLog) {
-    flush_log(false);
-    remote_log_init_SD(); // store log on sd card
-  } else flush_log(true);
-}
-
-static void logTask(void *arg) {
-  // separate task to reduce stack size in other tasks
-  while(true) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    vsnprintf(outBuf, MAX_OUT, fmtBuf, arglist);
-    va_end(arglist);
-    xSemaphoreGive(logSemaphore);
-  }
-}
-
-void logPrint(const char *format, ...) {
-  // feeds logTask to format message, then outputs as required
-  if (logMutex == NULL) logSetup();
-  if (xSemaphoreTake(logMutex, pdMS_TO_TICKS(logWait)) == pdTRUE) {
-    strncpy(fmtBuf, format, MAX_OUT);
-    va_start(arglist, format); 
-    vTaskPrioritySet(logHandle, uxTaskPriorityGet(NULL) + 1);
-    xTaskNotifyGive(logHandle);
-    outBuf[MAX_OUT - 2] = '\n'; 
-    outBuf[MAX_OUT - 1] = 0; // ensure always have ending newline
-    xSemaphoreTake(logSemaphore, portMAX_DELAY); // wait for logTask to complete
-
-    // output message to various recipients
-    size_t msgLen = strlen(outBuf);
-    if (msgLen > 1) {
-#ifdef AUXILIARY
-      sendSSE("log", outBuf);
-#else
-      wsAsyncSendText(outBuf); // output to browser over web socket
-#endif
-      if (outBuf[msgLen - 2] == '~') outBuf[msgLen - 2] = ' '; // remove '~' if present
-    }
-    if (monitorOpen) Serial.print(outBuf); // output to monitor console if attached
-    else delay(10); // allow time for other tasks
-    if (msgLen > 1) {
-      ramLogStore(msgLen); // store in rtc ram 
-      if (sdLog) {
-        if (log_remote_fp != NULL) {
-          // output to SD if file opened
-          fwrite(outBuf, sizeof(char), msgLen, log_remote_fp); // log.txt
-          // periodic sync to SD
-          if (counter_write++ % WRITE_CACHE_CYCLE == 0) fsync(fileno(log_remote_fp));
-        } 
-      }
-    }
-    xSemaphoreGive(logMutex);
-  } 
-}
-
-void logLine() {
-  logPrint(" \n");
-}
-
-int vprintfRedirect(const char* format, va_list args) {
-  // format esp_log() output for logPrint()
-  char buffer[256];
-  int len = vsnprintf(buffer, sizeof(buffer), format, args);
-  logPrint("%s", buffer);
-  return len;
-}
-
-void logSetup() {
-  // prep logging environment
-  if (logMutex == NULL) {
-    set_arduino_panic_handler(appPanicHandler, NULL);
-#if CONFIG_IDF_TARGET_ESP32S3
-   HEAP_MEM = psramFound() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL;
-#else
-    // Original ESP32 must use internal memory for stacks
-    HEAP_MEM = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-#endif
-    Serial.begin(115200);
-    Serial.setDebugOutput(DBG_ON);
-    printf("\n\n");
-    if (DEBUG_MEM) printf("init > Free: heap %lu\n", ESP.getFreeHeap()); 
-    (DBG_ON) ? esp_log_level_set("*", DBG_LVL) : esp_log_level_set("*", ESP_LOG_NONE); // suppress esp log m+essages
-    esp_log_set_vprintf(vprintfRedirect); // redirect esp_log output to app log
-    if (crashLoop == MAGIC_NUM) snprintf(startupFailure, SF_LEN, STARTUP_FAIL "Crash loop detected, check log %s", (brownoutStatus == 'B' || brownoutStatus == 'R') ? "(brownout)" : " ");
-    crashLoop = MAGIC_NUM;
-    logSemaphore = xSemaphoreCreateBinary(); // flag that log message formatted
-    logMutex = xSemaphoreCreateMutex(); // control access to log formatter
-    xSemaphoreGive(logSemaphore);
-    xSemaphoreGive(logMutex);
-    xTaskCreateWithCaps(logTask, "logTask", LOG_STACK_SIZE, NULL, LOG_PRI, &logHandle, HEAP_MEM);
-    if (mlogEnd >= RAM_LOG_LEN) ramLogClear(); // init
-    logPrint("\n\n=============== %s %s ===============\n", APP_NAME, APP_VER);
-    LOG_INF("Setup RAM based log, size %u, starting from %u", RAM_LOG_LEN, mlogEnd);
-    initBrownout();
-    prepInternalTemp();
-    boardInfo();
-    LOG_INF("Compiled with arduino-esp32 v%s", ESP_ARDUINO_VERSION_STR);
-    wakeupResetReason();
-     if (jsonBuff == NULL) jsonBuff = psramFound() ? (char*)ps_malloc(JSON_BUFF_LEN) : (char*)malloc(JSON_BUFF_LEN); 
-    if (!DBG_ON) esp_log_level_set("*", ESP_LOG_ERROR); // show ESP_LOG_ERROR messages during init
-    debugMemory("logSetup");
-  }
-}
-
-void formatHex(const char* inData, size_t inLen) {
-  // format data as hex bytes for output
-  char formatted[(inLen * 3) + 1];
-  for (int i=0; i<inLen; i++) sprintf(formatted + (i*3), "%02x ", inData[i]);
-  formatted[(inLen * 3)] = 0; // terminator
-  LOG_INF("Hex: %s", formatted);
-}
-
-const char* espErrMsg(esp_err_t errCode) {
-  // convert esp error code to text
-  // https://github.com/espressif/esp-idf/blob/master/components/esp_common/include/esp_err.h
-  static char errText[100];
-  esp_err_to_name_r(errCode, errText, 100);
-  return errText;
-}
 
 /****************** base 64 ******************/
 
-#define BASE64 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+// Optimal Base64 Lookup Table
+// - constexpr: Evaluated at compile-time, placed in .rodata (Flash), no RAM usage.
+// - uint8_t: Matches the destination buffer type exactly, preventing implicit conversions.
+// - [64]: Exact size for 6-bit indices (0-63). No wasted null-terminator byte.
+constexpr uint8_t BASE64_LUT[64] = {
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+    'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
+    'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+    'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '+', '/'
+};
 
-const uint8_t* encode64chunk(const uint8_t* inp, int rem) {
-  // receive 3 byte input buffer and return 4 byte base64 buffer
-  rem = 3 - rem; // last chunk may be less than 3 bytes 
-  uint32_t buff = 0; // hold 3 bytes as shifted 24 bits
-  static uint8_t b64[4];
-  // shift input into buffer
-  for (int i = 0; i < 3 - rem; i++) buff |= inp[i] << (8*(2-i)); 
-  // shift 6 bit output from buffer and encode
-  for (int i = 0; i < 4 - rem; i++) b64[i] = BASE64[buff >> (6*(3-i)) & 0x3F]; 
-  // filler for last chunk if less than 3 bytes
-  for (int i = 0; i < rem; i++) b64[3-i] = '='; 
+const uint8_t* encode64chunk(const uint8_t* inp, size_t valid_bytes) {
+  // Receive up to 3 bytes of input and return a 4-byte base64 buffer.
+  // valid_bytes must be 1, 2, or 3.
+  const size_t missing_bytes = 3 - valid_bytes;
+  thread_local static uint8_t b64[4]; // Thread-local to prevent race conditions
+  uint32_t buff = 0; // Hold up to 3 bytes as shifted 24 bits
+
+  // Unrolled shift input into buffer for maximum performance
+  if (valid_bytes > 0) {
+    buff |= ((uint32_t)inp[0]) << 16;
+  }
+  if (valid_bytes > 1) {
+    buff |= ((uint32_t)inp[1]) << 8;
+  }
+  if (valid_bytes > 2) {
+    buff |= ((uint32_t)inp[2]);
+  }
+
+  // Unrolled 6-bit output extraction and encoding
+  b64[0] = BASE64_LUT[(buff >> 18) & 0x3F];
+  b64[1] = BASE64_LUT[(buff >> 12) & 0x3F];
+  b64[2] = BASE64_LUT[(buff >> 6) & 0x3F];
+  b64[3] = BASE64_LUT[buff & 0x3F];
+
+  // Filler for last chunk if less than 3 valid bytes
+  if (missing_bytes > 0) {
+    b64[3] = '=';
+  }
+  if (missing_bytes > 1) {
+    b64[2] = '=';
+  }
+
   return b64;
 }
 
 const char* encode64(const char* inp) {
-  // helper to base64 encode strings up to 90 chars long
-  static char encoded[121]; // space for 4/3 expansion + terminator
-  encoded[0] = 0;
-  int len = strlen(inp);
+  // Helper to base64 encode strings up to 90 chars long.
+  thread_local static char encoded[121]; // Thread-safe space for 4/3 expansion + terminator
+  encoded[0] = '\0';
+  
+  if (inp == nullptr) {
+    return encoded;
+  }
+
+  size_t len = strlen(inp);
   if (len > 90) {
-    LOG_WRN("Input string too long: %u chars", len);
+    LOG_WRN("Input string too long: %zu chars", len);
     len = 90;
   }
-  for (int i = 0; i < len; i += 3) 
-    strncat(encoded, (char*)encode64chunk((uint8_t*)inp + i, min(len - i, 3)), 4);
+
+  size_t outLen = 0;
+  for (size_t i = 0; i < len; i += 3) {
+    // Calculate valid bytes for this chunk (1, 2, or 3)
+    size_t valid_bytes = (len - i < 3) ? (len - i) : 3;
+    
+    // Copy 4 bytes from the chunk result
+    const uint8_t* chunk = encode64chunk((const uint8_t*)inp + i, valid_bytes);
+    encoded[outLen]     = (char)chunk[0];
+    encoded[outLen + 1] = (char)chunk[1];
+    encoded[outLen + 2] = (char)chunk[2];
+    encoded[outLen + 3] = (char)chunk[3];
+    
+    outLen += 4;
+  }
+  
+  encoded[outLen] = '\0';  
   return encoded;
 }
 
 
-/************** task monitoring ***************/
+/********************* LED Lamp Driver **********************/
 
-#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 1, 0)
+// Single-colour (analogWrite), WS2812 / SK6812 (rgbLedWrite), 3-pin RGB (ledcWrite)
+// DevStatus -> colour + blink, global perceptual brightness,
+// Use the widest-separated colors (Red, Yellow, Green, Cyan, Blue, Magenta) for important states
+// For single color LED the averages are Red/Green/Blue 85, Orange 98, Yellow 131, Lime 122, Cyan 170, Magenta 138, White 255.
+//
+// s60sc 2026
 
-static const char* getTaskStateString(eTaskState state) {
-  // 
-  switch (state) { 
-    case eRunning: return "Running"; 
-    case eReady: return "Ready"; 
-    case eBlocked: return "Blocked"; 
-    case eSuspended: return "Suspended"; 
-    case eDeleted: return "Deleted"; 
-    case eInvalid: return "Invalid"; 
-    default: return "Unknown";
+int lampPinG = -1; // RGB3Pin only (green)
+int lampPinB = -1; // RGB3Pin only (blue)
+int lampPin; // pin for single color LED, WS2812, 3 color RGB red
+uint8_t lampLevel; // brightness of on board lamp led 
+bool lampAuto = false; // if true in conjunction with pirUse and accelUse, switch on lamp when PIR or accelerometer activated at night
+bool lampNight; // if true, lamp comes on at night (not used)
+int lampMode; // how lamp is used
+int lampType = 0; // type of lamp LED 
+int lampActiveHi; // whether lamp lit when pulled Hi (true) or Lo (false)
+
+// Multiples of 2 from Rapid blink duration
+enum class Blink : uint8_t { Solid, Slow, Medium, Fast, Rapid, Count };
+enum class Color : uint8_t {
+  Red, Orange, Yellow, Lime, Green, Teal, Cyan, 
+  Azure, Blue, Violet, Magenta, White, Count
+};
+
+// Data types
+struct Rgb { uint8_t r, g, b; };
+
+struct LedStyle {
+  Color color;
+  Blink blink;
+};
+
+TaskHandle_t ledHandle = NULL;
+static Brightness thisBright = (Brightness)lampLevel;
+static LedType thisLedType = (LedType)lampType;
+static DevStatus thisStatus = DevStatus::STARTING; // initial state  DevStatus enum must start with {READY, STARTING, FAILURE, ...
+static const uint32_t pwmFreqHz = 5000; // used by RGB3Pin and Mono
+static constexpr uint32_t kTickMs = 125; // duration of rapid blink in ms
+static bool lampInit = false;
+
+// Predeclared tables 
+constexpr Rgb kPalette[] = {
+  // must be in same order as enum Color
+    /* Red     */ {255,   0,   0},
+    /* Orange  */ {255,  40,   0},
+    /* Yellow  */ {255, 140,   0},
+    /* Lime    */ {110, 255,   0},
+    /* Green   */ {  0, 255,   0},
+    /* Teal    */ {  0, 255,  80},
+    /* Cyan    */ {  0, 255, 255},
+    /* Azure   */ {  0, 100, 255},
+    /* Blue    */ {  0,   0, 255},
+    /* Violet  */ {120,   0, 255},
+    /* Magenta */ {255,   0, 160},
+    /* White   */ {255, 255, 255},
+};
+static_assert(std::size(kPalette) == static_cast<size_t>(Color::Count), "kPalette must have one entry per Color");
+
+constexpr LedStyle kStyles[] = {
+  // DevStatus values applied in this order
+  // first entry should always be solid white if different states not used
+  {Color::White,  Blink::Solid},
+  {Color::Cyan,   Blink::Medium},
+  {Color::Red,    Blink::Rapid},
+  {Color::Blue,   Blink::Medium}, 
+  {Color::Green,  Blink::Solid},
+  {Color::Yellow, Blink::Fast},
+  {Color::Magenta, Blink::Slow},
+};
+static_assert(std::size(kStyles) >= static_cast<size_t>(DevStatus::Count), "LedStyle must have an entry in order of each devStatus");
+
+// Perceived % -> scale, gamma 2.2: round(255 * p^2.2)
+constexpr uint8_t kBrightnessScale[] = { 0, 12, 55, 135, 255 };   // Off/Low/Medium/High/Full
+static_assert(std::size(kBrightnessScale) == static_cast<size_t>(Brightness::Count),
+    "kBrightnessScale must have one entry per Brightness");
+
+constexpr uint8_t kBlinkToggleTicks[] = {
+  0,   // Solid
+  8,   // Slow   (toggle every 1000 ms)
+  4,   // Medium (toggle every 500 ms)
+  2,   // Fast   (toggle every 250 ms)
+  1    // Rapid  (toggle every 125 ms)
+};
+static_assert(std::size(kBlinkToggleTicks) == static_cast<size_t>(Blink::Count), "kBlinkToggleTicks must have one entry per Blink");
+
+// Lookup helpers 
+constexpr const LedStyle& styleFor(DevStatus s) { return kStyles[static_cast<size_t>(s)]; }
+constexpr Rgb rgbOf(Color c)                 { return kPalette[static_cast<size_t>(c)]; }
+
+constexpr uint8_t scaleChannel(uint8_t ch, uint8_t s) {
+  return static_cast<uint8_t>((ch * s + 127) / 255);
+}
+
+constexpr Rgb render(Color c, Brightness b) {
+  const Rgb     p = rgbOf(c);
+  const uint8_t s = kBrightnessScale[static_cast<size_t>(b)];
+  return { scaleChannel(p.r, s), scaleChannel(p.g, s), scaleChannel(p.b, s) };
+}
+
+// Single-colour LED: average of the (already brightness-scaled) channels
+constexpr uint8_t monoLevel(const Rgb& c) {
+  return static_cast<uint8_t>((c.r + c.g + c.b) / 3);
+}
+
+static_assert(monoLevel({255, 255, 255}) == 255, "White must map to full level");
+
+// Shared between API callers and ledTask (guarded by m_mux)
+portMUX_TYPE m_mux  = portMUX_INITIALIZER_UNLOCKED;
+Rgb          m_onColor     = {0, 0, 0};
+uint8_t      m_toggleTicks = 0;  // 0 = solid
+uint8_t      m_tickCount   = 0;
+bool         m_phaseOn     = true;
+bool         m_change      = false;   // change, redraw on next tick
+
+// Output stage: called from ledTask (or ledInit before the task starts)
+void writeLed(const Rgb& c) {
+  switch (thisLedType) {
+    case LedType::WS2812:
+      rgbLedWrite(lampPin, c.r, c.g, c.b);
+      break;
+    case LedType::RGB3Pin: {
+      const uint8_t r = lampActiveHi ? 255 - c.r : c.r;
+      const uint8_t g = lampActiveHi ? 255 - c.g : c.g;
+      const uint8_t b = lampActiveHi ? 255 - c.b : c.b;
+      ledcWrite(lampPin, r);
+      ledcWrite(lampPinG, g);
+      ledcWrite(lampPinB, b);
+      break;
+    }
+    case LedType::Mono: 
+    default: {
+      const uint8_t v = monoLevel(c);
+      analogWrite(lampPin, lampActiveHi ? 255 - v : v);
+      break;
+    }
   }
 }
 
-static void statsTask(void *arg) { 
-  // Output real time task stats periodically
-  #define STATS_TASK_PRIO     10
-  #define STATS_INTERVAL      30000 // ms
-  #define ARRAY_SIZE_OFFSET   40   // Increase this if ESP_ERR_INVALID_SIZE
+void ledTask(void*) {
+  TickType_t lastWake = xTaskGetTickCount();
+  const TickType_t period = pdMS_TO_TICKS(kTickMs);
 
-  bool onceOnly = *(bool*)arg; 
-  esp_err_t ret = ESP_OK;  
-  TaskStatus_t *statsArray = NULL;
-  UBaseType_t statsArraySize;
-  static configRUN_TIME_COUNTER_TYPE prevRunCounter = 0;
-  configRUN_TIME_COUNTER_TYPE runCounter;
-  
-  do {
-    delay(STATS_INTERVAL);
+  while (true) {
+    vTaskDelayUntil(&lastWake, period);
+    bool doWrite = false;
+    Rgb  out;
 
-    do { // fake loop for breaks
-      // Allocate array to store current task states
-      statsArraySize = uxTaskGetNumberOfTasks() + ARRAY_SIZE_OFFSET;
-      statsArray = (TaskStatus_t *)malloc(sizeof(TaskStatus_t) * statsArraySize);
-      if (statsArray == NULL) {
-        ret = ESP_ERR_NO_MEM;
-        break;
-      }
+    portENTER_CRITICAL(&m_mux);
+    if (m_change) {  // new status or brightness
+      m_change = false;
+      doWrite = true;
+    } else if (m_toggleTicks != 0 && ++m_tickCount >= m_toggleTicks) {
+      m_tickCount = 0;
+      m_phaseOn   = !m_phaseOn;
+      doWrite     = true;
+    }
+    out = m_phaseOn ? m_onColor : Rgb{0, 0, 0};
+    portEXIT_CRITICAL(&m_mux);
 
-      // Get current task states
-      statsArraySize = uxTaskGetSystemState(statsArray, statsArraySize, &runCounter);
-      if (statsArraySize == 0) {
-        ret = ESP_ERR_INVALID_SIZE;
-        break;
-      }
-
-      // Calculate total_elapsed_time in units of run time stats clock period
-      if (runCounter - prevRunCounter == 0) {
-        ret = ESP_ERR_INVALID_STATE;
-        break;
-      }
-
-      logPrint("\nTask stats interval %lus on %u cores\n", STATS_INTERVAL / 1000, CONFIG_FREERTOS_NUMBER_OF_CORES);
-      logPrint("\n| %-16s | %-10s | %-3s | %-4s | %-6s |\n", "Task name", "State", "Pri", "Core", "Core%");
-      logPrint("|------------------|------------|-----|------|--------|\n"); 
-      // Match each task in start_array to those in the end_array
-      for (int i = 0; i < statsArraySize; i++) {
-        float percentage_time = ((float)statsArray[i].ulRunTimeCounter * 100.0) / runCounter;
-        UBaseType_t coreId = statsArray[i].xCoreID;
-        logPrint("| %-16s | %-10s | %3u | %4c | %5.1f%% |\n", 
-          statsArray[i].pcTaskName, getTaskStateString(statsArray[i].eCurrentState), (int)statsArray[i].uxCurrentPriority, coreId == tskNO_AFFINITY ? '*' : '0' + (int)coreId, percentage_time);
-      }
-      logPrint("|------------------|------------|-----|------|--------|\n"); 
-    } while (false);
-
-    prevRunCounter = runCounter;
-    free(statsArray);
-    if (ret != ESP_OK) LOG_WRN("Failed to start task monitoring %s", espErrMsg(ret));
-  } while (!onceOnly);
-  vTaskDelete(NULL);
+    if (doWrite) writeLed(out);
+  }
 }
 
-void runTaskStats(bool _onceOnly) {
-  // invoke task stats monitoring
-  static bool onceOnly = _onceOnly;
-  // Allow other core to finish initialization
-  vTaskDelay(pdMS_TO_TICKS(100));
-  // Create and start stats task
-  xTaskCreatePinnedToCore(statsTask, "statsTask", 4096, &onceOnly, STATS_TASK_PRIO, NULL, tskNO_AFFINITY);
+// Recompute task data from status + brightness; restart blink phase "on"
+void applyState() {
+  const LedStyle& st = styleFor(thisStatus);
+  const Rgb     on = render(st.color, thisBright);
+  const uint8_t tk = kBlinkToggleTicks[static_cast<size_t>(st.blink)];
+
+  portENTER_CRITICAL(&m_mux);
+  m_onColor     = on;
+  m_toggleTicks = tk;
+  m_tickCount   = 0;
+  m_phaseOn     = true;
+  m_change       = true;
+  portEXIT_CRITICAL(&m_mux);
 }
+
+// Set device status: colour and blink rate come from the predeclared table.
+static void updateStatusLed(DevStatus s) {
+  thisStatus = s;
+  applyState();
+}
+
+static void setLedBrightness(Brightness b) {
+  thisBright = b;
+  applyState();
+}
+
+static void setupLamp() {
+  // setup lamp LED according to type
+  if (!lampInit) {
+    char val[12];
+    bool lampCfgChanged = false; // only rewrite configs.txt when the board values differ
+#ifdef LED_GPIO_NUM
+    lampCfgChanged = (lampPin != LED_GPIO_NUM);
+    lampPin = LED_GPIO_NUM;
+    snprintf(val, sizeof(val), "%d", lampPin);
+#if !defined(STANDALONE)
+    updateConfigVect("lampPin", val);
 #endif
-
-void checkMemory(const char* source) {
-  LOG_INF("%s Free: heap %u, block: %u, min: %u, pSRAM %u", strlen(source) ? source : "Setup", ESP.getFreeHeap(), ESP.getMaxAllocHeap(), ESP.getMinFreeHeap(), ESP.getFreePsram());
-  if (ESP.getFreeHeap() < WARN_HEAP) LOG_WRN("Free heap only %u, min %u", ESP.getFreeHeap(), ESP.getMinFreeHeap());
-  if (ESP.getMaxAllocHeap() < WARN_ALLOC) LOG_WRN("Max allocatable heap block is only %u", ESP.getMaxAllocHeap());
-  if (!strlen(source) && DEBUG_MEM) runTaskStats();
-}
-
-uint32_t checkStackUse(TaskHandle_t thisTask, int taskIdx) {
-  // get minimum free stack size for task since started
-  // taskIdx used to index minStack[] array
-  static uint32_t minStack[20]; 
-  uint32_t freeStack = 0;
-  if (thisTask != NULL) {
-    freeStack = (uint32_t)uxTaskGetStackHighWaterMark(thisTask);
-    if (!minStack[taskIdx]) {
-      minStack[taskIdx] = freeStack; // initialise
-      LOG_INF("Task %s on core %d, initial stack space %u", pcTaskGetTaskName(thisTask), xPortGetCoreID(), freeStack);
+#endif // LED_GPIO_NUM
+#ifdef USE_WS2812
+    if (lampType != (int)LedType::WS2812) lampCfgChanged = true;
+    lampType = (int)LedType::WS2812;
+#else
+    if (lampType == 0) lampType = (int)LedType::Mono;
+#endif
+    snprintf(val, sizeof(val), "%d", lampType);
+#if !defined(STANDALONE)
+    updateConfigVect("lampType", val);
+#endif
+    thisLedType = (LedType)lampType;
+    char lampStr[16];
+    if (lampPin) {
+      // hardware setup
+      switch (thisLedType) {
+        case LedType::RGB3Pin:
+          ledcAttach(lampPin, pwmFreqHz, 8);
+          ledcAttach(lampPinG, pwmFreqHz, 8);
+          ledcAttach(lampPinB, pwmFreqHz, 8);
+          snprintf(lampStr, sizeof(lampStr), "RGB3Pin");
+          break;
+        case LedType::WS2812:
+          // rgbLedWrite() sets up RMT on first call
+          snprintf(lampStr, sizeof(lampStr), "WS2812");
+          break;
+        case LedType::Mono:
+        default:
+          analogWriteResolution(lampPin, 8);  // 8 bit
+          analogWriteFrequency(lampPin, pwmFreqHz);
+          snprintf(lampStr, sizeof(lampStr), "Mono");
+          break;
+      }
+      applyState();
+      m_change = false;
+      writeLed(m_onColor);  // initial state
+      if (ledHandle == NULL) {
+        if (xTaskCreateWithCaps(&ledTask, "ledTask", LED_STACK_SIZE, NULL, LED_PRI, &ledHandle, STACK_MEM) != pdPASS) {
+          LOG_ERR("Failed to create ledTask");
+          return; // Do not set lampInit to true if task creation fails
+        }
+      }
+      lampInit = true;
+      if (lampLevel > 0) setLedBrightness ((Brightness)lampLevel);
+      // show lamp status during startup if off
+      else {
+        Brightness b = (lampType == (int)LedType::Mono) ? Brightness::High : Brightness::Low;
+        setLedBrightness(b);
+      }
+ #ifdef LED_GPIO_NUM
+      if (lampCfgChanged) updateStatus("save", "0", true);
+ #endif
+      LOG_INF("%s LED available on pin %d", lampStr, lampPin);
     }
-    if (freeStack < minStack[taskIdx]) {
-      minStack[taskIdx] = freeStack;
-      if (freeStack < MIN_STACK_FREE) LOG_WRN("Task %s on core %d, stack space only: %u", pcTaskGetTaskName(thisTask), xPortGetCoreID(), freeStack);
-      else LOG_INF("Task %s on core %d, stack space reduced to %u", pcTaskGetTaskName(thisTask), xPortGetCoreID(), freeStack);
-    }
-  }
-  return freeStack;
+  } 
 }
 
-void debugMemory(const char* caller) {
-  if (DEBUG_MEM) {
-    logPrint("%s > Free: heap %u, block: %u, min: %u, pSRAM %u\n", caller, ESP.getFreeHeap(), ESP.getMaxAllocHeap(), ESP.getMinFreeHeap(), ESP.getFreePsram());
-    delay(FLUSH_DELAY);
+void setLamp(DevStatus s) {
+  // control lamp status
+  if (lampPin) {
+    if (!lampInit) setupLamp();
+    if (lampInit) updateStatusLed(s);
   }
 }
 
-/****************** send device to sleep (light or deep), watchdog, panics ******************/
+void setLamp(uint8_t newLampLevel) {
+  // Set overall brightness (perceptually scaled)
+  setLedBrightness((Brightness)newLampLevel);
+}
+
+void twinkleLed(uint8_t ledPin, uint16_t interval, uint8_t blinks) {
+  // twinkle led, for given number of blinks, 
+  //  with given interval in ms between blinks
+  bool ledState = true;
+  for (int i=0; i<blinks*2; i++) {
+    digitalWrite(ledPin, ledState);
+    delay(interval);
+    ledState = !ledState;
+  }
+}
+
+/****************** startup, send device to sleep (light or deep), restart ******************/
 
 #include <esp_wifi.h>
-#include <driver/gpio.h>
 
 void doRestart(const char* restartStr) {
   LOG_ALT("Controlled restart: %s", restartStr);
@@ -1274,86 +789,26 @@ void doRestart(const char* restartStr) {
   if (mqtt_active) stopMqttClient();
 #endif  
   resetCrashLoop();
-  flush_log(true);
-  delay(2000);
+  flush_log(true); // SD
+  logFlush(500); // monitor
+  delay(1000);
   ESP.restart();
 }
 
-static esp_sleep_wakeup_cause_t printWakeupReason() {
-  esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
-  switch(wakeup_reason) {
-    case ESP_SLEEP_WAKEUP_EXT0 : LOG_INF("Wakeup by external signal using RTC_IO"); break;
-    case ESP_SLEEP_WAKEUP_EXT1 : LOG_INF("Wakeup by external signal using RTC_CNTL"); break;
-    case ESP_SLEEP_WAKEUP_TIMER : LOG_INF("Wakeup by internal timer"); break;
-    case ESP_SLEEP_WAKEUP_TOUCHPAD : LOG_INF("Wakeup by touchpad"); break;
-    case ESP_SLEEP_WAKEUP_ULP : LOG_INF("Wakeup by ULP program"); break;
-    case ESP_SLEEP_WAKEUP_GPIO: LOG_INF("Wakeup by GPIO"); break;    
-    case ESP_SLEEP_WAKEUP_UART: LOG_INF("Wakeup by UART"); break; 
-    default : LOG_INF("Wakeup by reset"); break;
+static void sleepTimer(bool startCycle) {
+  // go into deep sleep for defined time
+  // maximum sleep time is c. 2 hours, so multiple sleep cycles needed for long durations
+  if (startCycle) remainingSeconds = deepSleepTimer;
+  if (remainingSeconds > 0) {
+    uint32_t sleepNow = min(remainingSeconds, (uint32_t)3600); // use 1 hour (3600 secs)  as sleep cycle duration
+    remainingSeconds -= sleepNow;
+    esp_sleep_enable_timer_wakeup((uint64_t)sleepNow * 1000000ULL); // in micro secs
+    esp_deep_sleep_start();
   }
-  return wakeup_reason;
-}
-
-void appPanicHandler(arduino_panic_info_t *info, void *arg) {
-  // store crash backtrace and delay reboot to avoid thrashing
-  // https://github.com/espressif/arduino-esp32/blob/master/cores/esp32/esp32-hal-misc.c
-  strncpy(btReason, info->reason, sizeof(btReason) - 1);
-  btCore = info->core;
-  btLen = info->backtrace_len;
-  for (int i = 0; i < info->backtrace_len; i++) backtrace[i] = info->backtrace[i];
-  haveTrace = MAGIC_NUM; // flag that backtrace available
-  esp_rom_delay_us(PANIC_DELAY * 1000 * 1000);
-}
-
-static void showBacktrace() {
-  // display backtrace following a panic
-  if (haveTrace == MAGIC_NUM) {
-    haveTrace = 0;
-    char bt[220];
-    sprintf(bt, "%s on core %d", btReason, btCore);
-    LOG_WRN("%s", bt);
-    bt[0] = 0;
-    for (int i = 0; i < btLen; i++) { 
-      snprintf(bt + strlen(bt), sizeof(bt) - strlen(bt) - 11, "0x%08x ", (unsigned int)backtrace[i]); // 11 is size of new trace hex
-    }
-    LOG_WRN("Paste backtrace below into Arduino Exception Decoder:\n");
-    logPrint("Backtrace: %s\n\n", bt);
-  }
-}
-
-static esp_reset_reason_t printResetReason() {
-  esp_reset_reason_t bootReason = esp_reset_reason();
-  switch (bootReason) {
-    case ESP_RST_UNKNOWN: LOG_INF("Reset for unknown reason"); break;
-    case ESP_RST_POWERON: {
-      LOG_INF("Power on reset");
-      brownoutStatus = 0;
-      messageLog[0] = 0;
-      break;
-    }
-    case ESP_RST_EXT: LOG_INF("Reset from external pin"); break;
-    case ESP_RST_SW: LOG_INF("Software reset via esp_restart"); break;
-    case ESP_RST_PANIC: LOG_INF("Software reset due to exception/panic"); break;
-    case ESP_RST_INT_WDT: LOG_INF("Reset due to interrupt watchdog"); break;
-    case ESP_RST_TASK_WDT: LOG_INF("Reset due to task watchdog"); break;
-    case ESP_RST_WDT: LOG_INF("Reset due to other watchdogs"); break;
-    case ESP_RST_DEEPSLEEP: LOG_INF("Reset after exiting deep sleep mode"); break;
-    case ESP_RST_BROWNOUT: LOG_INF("Software reset due to brownout"); break;
-    case ESP_RST_SDIO: LOG_INF("Reset over SDIO"); break;
-    default: LOG_WRN("Unhandled reset reason"); break;
-  }
-  showBacktrace();
-  return bootReason;
-}
-
-esp_sleep_wakeup_cause_t wakeupResetReason() {
-  printResetReason();
-  esp_sleep_wakeup_cause_t wakeupReason = printWakeupReason();
-  return wakeupReason;
 }
 
 void goToSleep(bool deepSleep) {
-#if !CONFIG_IDF_TARGET_ESP32C3
+#if !CONFIG_IDF_TARGET_ESP32C3 && !CONFIG_IDF_TARGET_ESP32P4
   // if deep sleep, restarts with reset
   // if light sleep, restarts by continuing this function
   LOG_INF("Going into %s sleep", deepSleep ? "deep" : "light");
@@ -1362,10 +817,16 @@ void goToSleep(bool deepSleep) {
     if (wakePin >= 0) {
       // wakeup on pin low (0) or high (1)
       // needs to be RTC pin and support input pullup/down
+      // Boot button can be used as manual wake pin
+      // To use LDR or TDR on wake pin, connect it between pin and 3V3
+      // uses internal pulldown resistor as voltage divider
+      // but may need to add external pull down between pin
+      // and GND to alter required level for wakeup
       pinMode(wakePin, wakeLevel == 0 ? INPUT_PULLUP : INPUT_PULLDOWN);
       esp_sleep_enable_ext0_wakeup((gpio_num_t)wakePin, wakeLevel);
-    }
-    esp_deep_sleep_start();
+      esp_deep_sleep_start();
+    } else if (deepSleepTimer) sleepTimer(true); // use timer
+    // no action if no wake pin or timer
   } else {
     // light sleep
     esp_wifi_stop();
@@ -1375,15 +836,84 @@ void goToSleep(bool deepSleep) {
   }
   // light sleep restarts here
   LOG_INF("Light sleep wakeup");
-  esp_wifi_start();
+  if (netMode != 1) esp_wifi_start();
 #else
   LOG_WRN("This function not compatible with ESP32-C3");
 #endif
 }
 
+static void statusCheckTask(void* parameter) {
+  while (true) {
+    // regular status checks
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    checkDataFiles(); // returns at once when done, retries a failed download
+    if (appSetupDone) doAppPing(timeSynchronized);
+    checkScheduledRestart();
+#if INCLUDE_MQTT
+    if (mqtt_active) startMqttClient();
+#endif
+  }
+}
+
+void runStatusCheck() {
+  if (statusCheckHandle) xTaskNotifyGive(statusCheckHandle);
+}
+
+bool checkAppReady() {
+  if (!DBG_ON) {
+    esp_log_level_set("*", ESP_LOG_NONE); // suppress ESP_LOG_ERROR messages
+    logReleaseEspLog();
+  }
+  // an app that sets it itself in appSetup() keeps its periodic retries (doAppPing) running after e.g. one failed boot download
+  bool ok = !startupFailure[0];
+  if (ok) appSetupDone = true;
+  if (!ok) LOG_WRN("%s", startupFailure);
+  ok ? setLamp(DevStatus::READY) : setLamp(DevStatus::FAILURE);
+  return ok;
+}
+
+bool utilsStartup() {
+  bool res = false;
+  initBrownout();
+  sleepTimer(false);
+#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4
+  STACK_MEM = psramFound() ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL;
+#else
+  // Original ESP32 must use internal memory for stacks
+  STACK_MEM = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+#endif
+  logSetup();
+#ifdef NEED_PSRAM
+  if (psramFound()) {
+    if (ESP.getPsramSize() < MIN_PSRAM * ONEMEG) 
+      snprintf(startupFailure, SF_LEN, STARTUP_FAIL "App needs at least %dMB PSRAM", MIN_PSRAM);
+  } else snprintf(startupFailure, SF_LEN, STARTUP_FAIL "Need PSRAM to be enabled");
+  if (startupFailure[0]) LOG_WRN("%s", startupFailure);
+#endif
+
+  prepInternalTemp();
+  if (jsonBuff == NULL) jsonBuff = psramFound() ? (char*)ps_malloc(JSON_BUFF_LEN) : (char*)malloc(JSON_BUFF_LEN);
+  LOG_INF("Compiled with arduino-esp32 v%s", ESP_ARDUINO_VERSION_STR);
+  // prep storage
+  res = startStorage();
+  // Load saved user configuration
+  if (res) res = loadConfig();
+  setupLamp();
+  setLamp(DevStatus::STARTING);
+#ifdef DEV_ONLY
+  devSetup();
+#endif
+  if (statusCheckHandle == NULL) {
+    if (!strcmp(storageType, "SD_MMC")) xTaskCreateWithCaps(&statusCheckTask, "statusCheckTask", STATUS_STACK_SIZE, NULL, STATUS_PRI, &statusCheckHandle, STACK_MEM);
+    else xTaskCreate(&statusCheckTask, "statusCheckTask", STATUS_STACK_SIZE, NULL, STATUS_PRI, &statusCheckHandle); // cant use PSRAM as SPI conflict with flash storage
+  } 
+  return res;
+}
+
 // catch software resets due to brownouts
 //https://github.com/espressif/esp-idf/blob/master/components/esp_system/port/brownout.c
 
+#if !CONFIG_IDF_TARGET_ESP32P4
 #include "esp_private/system_internal.h"
 #include "esp_private/rtc_ctrl.h"
 #include "hal/brownout_ll.h"
@@ -1400,7 +930,7 @@ IRAM_ATTR static void notifyBrownout(void *arg) {
   esp_restart_noos(); // dirty reboot
 }
 
-static void initBrownout(void) {
+static void initBrownout() {
   // brownout warning only output once to prevent bootloop
   if (brownoutStatus == 'R') LOG_WRN("Brownout warning previously notified");
   else if (brownoutStatus == 'B') {
@@ -1421,142 +951,9 @@ static void initBrownout(void) {
     brownoutStatus = 0; 
   }
 }
-
-void forceCrash() {
-  // force crash for testing purposes
-  delay(5000);
-#pragma GCC diagnostic ignored "-Wdiv-by-zero"
-  printf("%u\n", 1/0);
-#pragma GCC diagnostic warning "-Wdiv-by-zero"
-}
-
-/************************ board info **************************/
-
-static void boardInfo() {
-  LOG_INF("Chip %s, %d cores @ %dMhz, rev %d", ESP.getChipModel(), ESP.getChipCores(), ESP.getCpuFreqMHz(), ESP.getChipRevision() / 100);
-  FlashMode_t ideMode = ESP.getFlashChipMode();
-  LOG_INF("Flash %s, mode %s @ %dMhz", fmtSize(ESP.getFlashChipSize()), (ideMode == FM_QIO ? "QIO" : ideMode == FM_QOUT ? "QOUT" : ideMode == FM_DIO ? "DIO" : ideMode == FM_DOUT ? "DOUT" : "UNKNOWN"), ESP.getFlashChipSpeed() / OneMHz);
-
-#if defined(CONFIG_SPIRAM_MODE_OCT)
-  const char* psramMode = "OPI";
-#else 
-  const char* psramMode = "QSPI";
-#endif
-  char memInfo[100] = "none";
-#if !CONFIG_IDF_TARGET_ESP32C3
-  if (psramFound()) sprintf(memInfo, "%s, mode %s @ %dMhz", fmtSize(ESP.getPsramSize()), psramMode, CONFIG_SPIRAM_SPEED);
-#endif
-  LOG_INF("PSRAM %s", memInfo);
-}
-
-#include "esp32-hal-periman.h"
-static void printGpioInfo() {
-  // from https://github.com/espressif/arduino-esp32/blob/master/cores/esp32/chip-debug-report.cpp
-  logPrint("Assigned GPIO Info:\n");
-  for (uint8_t i = 0; i < SOC_GPIO_PIN_COUNT; i++) {
-    if (!perimanPinIsValid(i)) continue;  //invalid pin
-    peripheral_bus_type_t type = perimanGetPinBusType(i);
-    if (type == ESP32_BUS_TYPE_INIT) continue;  //unused pin
-
-    char gpioInf[100];
-    char* p = gpioInf;
-#if defined(BOARD_HAS_PIN_REMAP)
-    int dpin = gpioNumberToDigitalPin(i);
-    if (dpin < 0) continue;  //pin is not exported
-    else p+= sprintf(p, "  D%-3d|%4u : ", dpin, i);
 #else
-    p+= sprintf(p, "  %4u : ", i);
+static void initBrownout() {
+  // ESP32-P4 uses LP_ANA/LP_SYS rather than legacy RTC_CNTL; rely on IDF default brownout handling
+  brownoutStatus = 0;
+}
 #endif
-    const char *extra_type = perimanGetPinBusExtraType(i);
-    if (extra_type) p+= sprintf(p, "%s", extra_type);
-    else p+= sprintf(p, "%s", perimanGetTypeName(type));
-    int8_t bus_number = perimanGetPinBusNum(i);
-    if (bus_number != -1) p+= sprintf(p, "[%u]", bus_number);
-
-    int8_t bus_channel = perimanGetPinBusChannel(i);
-    if (bus_channel != -1) p+= sprintf(p, "[%u]", bus_channel);
-    *p = 0;
-    logPrint("%s\n", gpioInf);
-  }
-}
-
-// display partition map
-const char* partitionTypeToStr(uint8_t type) {
-  // Map type to string
-  switch (type) {
-    case ESP_PARTITION_TYPE_APP: return "APP";
-    case ESP_PARTITION_TYPE_DATA: return "DATA";
-    default: return "UNKNOWN";
-  }
-}
-
-const char* partitionSubtypeToStr(uint8_t type, uint8_t subtype) {
-  // Map subtype to string based on type
-  if (type == ESP_PARTITION_TYPE_APP) {
-    switch (subtype) {
-      case ESP_PARTITION_SUBTYPE_APP_FACTORY: return "Factory";
-      case ESP_PARTITION_SUBTYPE_APP_OTA_0: return "OTA_0";
-      case ESP_PARTITION_SUBTYPE_APP_OTA_1: return "OTA_1";
-      case ESP_PARTITION_SUBTYPE_APP_OTA_2: return "OTA_2";
-      case ESP_PARTITION_SUBTYPE_APP_OTA_3: return "OTA_3";
-      case ESP_PARTITION_SUBTYPE_APP_OTA_4: return "OTA_4";
-      case ESP_PARTITION_SUBTYPE_APP_OTA_5: return "OTA_5";
-      default: return "App_Other";
-    }
-  } else if (type == ESP_PARTITION_TYPE_DATA) {
-    switch (subtype) {
-      case ESP_PARTITION_SUBTYPE_DATA_OTA: return "OTA_Data";
-      case ESP_PARTITION_SUBTYPE_DATA_PHY: return "PHY";
-      case ESP_PARTITION_SUBTYPE_DATA_NVS: return "NVS";
-      case ESP_PARTITION_SUBTYPE_DATA_NVS_KEYS: return "NVS_Keys";
-      case ESP_PARTITION_SUBTYPE_DATA_SPIFFS: return "SPIFFS";
-      case ESP_PARTITION_SUBTYPE_DATA_FAT: return "FAT";
-      default: return "Data_Other";
-    }
-  }
-  return "Unknown";
-}
-
-static void printPartitionTable() {
-  // print all partitions
-  logPrint("%-12s %-6s %-12s %-10s %-12s %-10s", "Partition", "Type", "Subtype", "Address", "Size", "Encrypted\n");
-  logPrint("-----------------------------------------------------------------\n");
-
-  // Get iterator for all partitions
-  esp_partition_iterator_t iter = esp_partition_find(ESP_PARTITION_TYPE_ANY, ESP_PARTITION_SUBTYPE_ANY, NULL);
-
-  if (iter == NULL) {
-    LOG_ERR("No partitions found");
-    return;
-  }
-
-  // Iterate through all partitions
-  do {
-    const esp_partition_t* part = esp_partition_get(iter);
-    const char* typeStr = partitionTypeToStr(part->type);
-    const char* subtypeStr = partitionSubtypeToStr(part->type, part->subtype);
-    const char* label = part->label;
-    logPrint("%-12s %-6s %-12s 0x%08lX %-12s %-10s\n",
-      label, typeStr, subtypeStr, part->address, fmtSize(part->size), part->encrypted ? "Yes" : "No");
-    iter = esp_partition_next(iter);
-  } while (iter != NULL);
-
-  // Free iterator
-  esp_partition_iterator_release(iter);
-}
-
-void showSys() {
-  // output system details to web log
-  logLine();
-  boardInfo();
-  logLine();
-  logPrint("%s v%s, arduino-esp32 v%s\n", APP_NAME, APP_VER, ESP_ARDUINO_VERSION_STR);
-  logLine();
-  printPartitionTable();
-  logLine();
-  printGpioInfo();
-  logLine();
-  runTaskStats(true);
-  logLine();
-  //gpio_dump_io_configuration(stdout, SOC_GPIO_VALID_GPIO_MASK);
-}

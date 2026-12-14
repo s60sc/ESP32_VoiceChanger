@@ -68,7 +68,7 @@ static void generateSineWave(uint16_t frequency, uint8_t amplitude) {
   for (int i = 0; i < dataPoints; i++) {
     sineWaveTable[i] = static_cast<int8_t>(sin(M_PI * 2 * frequency * i / SAMPLE_RATE) * amplitude);
   }
-  LOG_INF("Generated %i sine wave data points", dataPoints);
+  LOG_INF("Generated %lu sine wave data points", dataPoints);
 }
 
 static void calcQvals() {

@@ -30,8 +30,9 @@ int switchModePin; // switch use of pot between vol (high) & brightness (low)
 uint8_t BRIGHTNESS = 3; // audio led level 
 bool DISABLE = false; // temporarily disable filter settings on browser
 bool USE_POT = false; // whether external volume / brightness control potentiometer being used
-volatile audioAction THIS_ACTION = NO_ACTION;
+std::atomic<audioAction> THIS_ACTION = NO_ACTION;
 SemaphoreHandle_t audioSemaphore = NULL; // disables interrupts whilst state change occuring
+bool useUart = false;
 
 // n/a
 bool streamVid = false;
@@ -42,7 +43,7 @@ static inline void IRAM_ATTR wakeTask(TaskHandle_t thisTask) {
   // utility function to resume task from pin interrupt
   BaseType_t xHigherPriorityTaskWoken = pdFALSE;
   vTaskNotifyGiveFromISR(thisTask, &xHigherPriorityTaskWoken);
-  if (xHigherPriorityTaskWoken) portYIELD_FROM_ISR();
+  portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
 }
 
 // ISRs called by pin interrupt
@@ -68,7 +69,7 @@ void IRAM_ATTR passISR() {
 }
 
 void IRAM_ATTR stopISR() {
-  stopAudio = true;
+  stopAudio.store(true, std::memory_order_relaxed);
 }
 
 uint8_t getBrightness() {
@@ -110,7 +111,7 @@ void setupAudioLed() {
   lampPin = saudioLedPin;
 }
 
-void setupVC() {
+static void setupVC() {
   // setup control buttons, pull to ground to activate
   if (buttonRecPin > 0) {
     pinMode(buttonRecPin, INPUT_PULLUP);
@@ -132,7 +133,6 @@ void setupVC() {
 
   audioSemaphore = xSemaphoreCreateBinary();
   prepAudio(); // report on device status
-  xSemaphoreGive(audioSemaphore);
 }
 
 static void doDownload(httpd_req_t* req) {
@@ -161,6 +161,16 @@ static void doDownload(httpd_req_t* req) {
     } else LOG_WRN("Recorded content is empty");
     httpd_resp_sendstr_chunk(req, NULL); // signal end of data
   } else LOG_WRN("PSRAM and recording needed for download"); 
+}
+
+bool appSetup() {
+  setupAudioLed();
+  prepPeripherals();
+  setupVC();
+#if INCLUDE_RTSP
+  prepRTSP();
+#endif
+  return true;
 }
 
 /************************ webServer callbacks *************************/
@@ -258,7 +268,7 @@ void appSpecificWsHandler(const char* wsMsg) {
     case 'S':
       // status request
       buildJsonString(wsLen); // required config number
-      logPrint("%s\n", jsonBuff);
+      LOG_RAW("%s\n", jsonBuff);
     break;
     case 'U':
       // update or control request
@@ -281,10 +291,10 @@ void wsJsonSend(const char* keyStr, const char* valStr) {
   wsAsyncSendText(jsondata);
 }
 
-void buildAppJsonString(bool filter) {
+char* buildAppJsonString(bool filter) {
   // build app specific part of json string
   char* p = jsonBuff + 1;
-  *p = 0;
+  return p;
 }
 
 esp_err_t appSpecificWebHandler(httpd_req_t* req, const char* variable, const char* value) {
@@ -297,12 +307,15 @@ esp_err_t appSpecificWebHandler(httpd_req_t* req, const char* variable, const ch
       // action request, allow return to web handler immediately,
       // otherwise if action takes too long, watchdog would be triggered
       THIS_ACTION = (audioAction)intVal;
-      stopAudio = true; // stop any unstopped action
-      wsAsyncSendText("#M0"); // stop browser mic sending
-      if ((THIS_ACTION != STOP_ACTION) && (xSemaphoreTake(audioSemaphore, pdMS_TO_TICKS(200)) == pdTRUE)) xTaskNotifyGive(audioHandle);
-      else LOG_WRN("Waiting for previous action to terminate");
+      stopAudio.store(true, std::memory_order_relaxed); // stop any unstopped action
+      wsAsyncSendText("#M0"); // stop browser mic sending    
+      if (THIS_ACTION != STOP_ACTION) {
+        if (xSemaphoreTake(audioSemaphore, pdMS_TO_TICKS(200)) == pdTRUE) xTaskNotifyGive(audioHandle);
+        else LOG_WRN("Waiting for previous action to terminate");
+      }
     }
   } else return ESP_FAIL;
+  httpd_resp_sendstr(req, NULL);
   return ESP_OK;
 }
 
@@ -323,7 +336,7 @@ bool appDataFiles() {
   return true;
 }
 
-void doAppPing() {}
+void doAppPing(bool timeSynced) {}
 
 void OTAprereq() {
   stopPing();

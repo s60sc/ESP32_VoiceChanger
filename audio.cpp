@@ -40,7 +40,7 @@ static bool micUse = false; // esp mic available
 bool micRem = false; // use browser mic (depends on app)
 static bool ampUse = false; // whether esp amp / speaker available
 bool spkrRem = false; // use browser speaker
-bool volatile stopAudio = false;
+std::atomic<bool> stopAudio = false;
 static bool micRecording = false;
 
 // I2S devices
@@ -58,7 +58,8 @@ int micSdPin = -1;  // I2S SD, PDM DAT
 // I2S Amplifier pins
 // MAX98357A 
 // SD leave as mono (unconnected)
-// Gain: 100k to GND works, not direct to GND. Unconnected is 9 dB 
+// Gain: 100k to GND works, not direct to GND. Unconnected is 9 dB
+// Use 5V power supply
 int mampBckIo = -1; // I2S BCLK or SCK
 int mampSwsIo = -1;  // I2S LRCLK or WS
 int mampSdIo = -1;   // I2S DIN
@@ -76,6 +77,10 @@ const size_t sampleBytes = DMA_BUFF_LEN * sampleWidth;
 int16_t* sampleBuffer = NULL;
 static uint8_t* wsBuffer = NULL;
 static size_t wsBufferLen = 0;
+
+// Event-driven wait semaphore to replace fixed delay polling for browser mic input
+static SemaphoreHandle_t wsAudioReadySemaphore = NULL;
+
 uint8_t* audioBuffer = NULL; // mic input streamed to NVR or RTSP
 size_t audioBytes = 0; 
 
@@ -162,7 +167,7 @@ static void applyMicGain(size_t bytesRead) {
     int shift = gainSteps;
     if (shift > 8) shift = 8; // limit maximum amplification (adjust as appropriate)
     for (int i = 0; i < samples; i++) {
-      int32_t v = (int32_t)sampleBuffer[i] << shift;
+      int32_t v = (int32_t)sampleBuffer[i] * (1 << shift);
       sampleBuffer[i] = (int16_t)constrain(v, SHRT_MIN, SHRT_MAX);
     }
   } else {
@@ -202,10 +207,6 @@ size_t updateWavHeader() {
 
 #ifdef ISVC
 
-#if !INCLUDE_RTSP
-bool rtspAudio = false;
-#endif
-
 static size_t micInput() {
   // get input from browser mic or else esp mic
   size_t bytesRead = (micRem) ? wsBufferLen : espMicInput();
@@ -216,7 +217,22 @@ static size_t micInput() {
     memcpy(sampleBuffer, wsBuffer, copyLen);
     wsBufferLen = 0;
     applyMicGain(copyLen);
-  } else if (micRem) delay(20);
+  } else if (micRem) {
+    // Event-driven wait for browser mic data, replacing fixed delay
+    if (wsAudioReadySemaphore != NULL) {
+      xSemaphoreTake(wsAudioReadySemaphore, pdMS_TO_TICKS(20));
+    } else {
+      delay(20); // Safe fallback
+    }
+    // Re-evaluate after wait
+    bytesRead = wsBufferLen;
+    if (bytesRead) {
+      size_t copyLen = bytesRead > MAX_PAYLOAD_LEN ? MAX_PAYLOAD_LEN : bytesRead;
+      memcpy(sampleBuffer, wsBuffer, copyLen);
+      wsBufferLen = 0;
+      applyMicGain(copyLen);
+    }
+  }
   return bytesRead;
 }
 
@@ -227,6 +243,11 @@ void browserMicInput(uint8_t* wsMsg, size_t wsMsgLen) {
     // copy browser mic input into sampleBuffer for amp
     memcpy(wsBuffer, wsMsg, wsMsgLen);
     wsBufferLen = wsMsgLen;
+    // Wake up the audio task waiting for browser mic data
+    if (wsAudioReadySemaphore != NULL) {
+      // Note: If this function is ever called from an ISR, use xSemaphoreGiveFromISR instead
+      xSemaphoreGive(wsAudioReadySemaphore);
+    }
   }
 }
 
@@ -257,7 +278,7 @@ static void makeRecording() {
     while (recAudioBytes < psramMax) {
       size_t bytesRead = micInput();
       if (bytesRead) {
-        // ensure we don't overflow recAudioBuffer
+        // prevent overflow recAudioBuffer
         size_t remaining = psramMax - recAudioBytes;
         size_t toCopy = bytesRead <= remaining ? bytesRead : remaining;
         memcpy(recAudioBuffer + recAudioBytes, sampleBuffer, toCopy);
@@ -267,12 +288,13 @@ static void makeRecording() {
           break;
         }
       }
-      if (stopAudio) break;
+      if (stopAudio.load(std::memory_order_relaxed)) break;
     } // psram full
-    if (!stopAudio) wsJsonSend("stopRec", "1");
+    bool stopped = stopAudio.load(std::memory_order_relaxed);
+    wsAsyncSendText("#R1"); 
     totalSamples = (recAudioBytes  - WAV_HDR_LEN) / sampleWidth;
-    LOG_INF("%s recording of %d samples", stopAudio ? "Stopped" : "Finished",  totalSamples);  
-    stopAudio = true;
+    LOG_INF("%s recording of %d samples", stopped ? "Stopped" : "Finished",  totalSamples);
+    stopAudio.store(true, std::memory_order_relaxed);
   } else LOG_WRN("PSRAM needed to record and play");
 }
 
@@ -282,23 +304,24 @@ static void playRecording() {
     for (int i = WAV_HDR_LEN; i < totalSamples * sampleWidth; i += sampleBytes) { 
       memcpy(sampleBuffer, recAudioBuffer+i, sampleBytes);
       ampOutput();
-      if (stopAudio) break;
+      if (stopAudio.load(std::memory_order_relaxed)) break;
     }
-    if (!stopAudio) wsJsonSend("stopPlay", "1");
-    LOG_INF("%s playing of %d samples", stopAudio ? "Stopped" : "Finished", totalSamples);
-    stopAudio = true;
+    bool stopped = stopAudio.load(std::memory_order_relaxed);
+    wsAsyncSendText("#P1"); 
+    LOG_INF("%s playing of %d samples", stopped ? "Stopped" : "Finished", totalSamples);
+    stopAudio.store(true, std::memory_order_relaxed);
   } else LOG_WRN("PSRAM needed to record and play");
 }
 
 static void VCactions() {
   // action user request
-  stopAudio = false;
+  stopAudio.store(false, std::memory_order_relaxed);
   closeI2S();
   prepAudio();
   setupFilters();
 
   // enum audioAction defined in appGlobals.h
-  switch (THIS_ACTION) {
+  switch (THIS_ACTION.load(std::memory_order_relaxed)) {
     case RECORD_ACTION:
       if (micRem) wsAsyncSendText("#M1");
       if (micUse || micRem) makeRecording();
@@ -312,7 +335,7 @@ static void VCactions() {
         if (micRem) wsAsyncSendText("#M1");
         LOG_INF("Passthru started");
         wsBufferLen = 0;
-        while (!stopAudio) passThru();
+        while (!stopAudio.load(std::memory_order_relaxed)) passThru();
         LOG_INF("Passthru stopped"); 
       }
     break;
@@ -387,7 +410,10 @@ static void camActions() {
   // apply esp mic input to required outputs
   while (true) {
     size_t bytesRead = 0;
-    if (micRecording || !audioBytes || spkrRem) bytesRead = espMicInput(); // load sampleBuffer
+    if (micRecording || !audioBytes || spkrRem) {
+      bytesRead = espMicInput(); // load sampleBuffer
+    }
+    
     if (bytesRead) {
       if (micRecording) {
         // record mic input to SD
@@ -398,10 +424,17 @@ static void camActions() {
         // fill audioBuffer to send to NVR
         memcpy(audioBuffer, sampleBuffer, bytesRead);
         audioBytes = bytesRead;
+        // Signal audioStream (in streamServer.cpp) that data is ready
+        if (audioReadySemaphore != NULL) {
+          xSemaphoreGive(audioReadySemaphore);
+        }
       }
       // intercom esp mic to browser speaker
       if (spkrRem) wsAsyncSendBinary((uint8_t*)sampleBuffer, bytesRead);
-    } else delay(20);
+    } else {
+      // Minimal yield to prevent WDT reset and CPU starvation if I2S returns 0
+      vTaskDelay(pdMS_TO_TICKS(1));
+    }
   }
 }
 
@@ -466,14 +499,18 @@ void prepAudio() {
 #ifdef ISCAM
   predefPins();
 #endif
-  if (MIC_CHAN == I2S_NUM_1 && !I2Smic) LOG_WRN("Only I2S devices supported on I2S_NUM_1");
-  else {
-    if (micSdPin <= 0) LOG_WRN("Microphone pins not defined");
+  if (!micRem) {
+    if (MIC_CHAN == I2S_NUM_1 && !I2Smic) LOG_WRN("Only I2S devices supported on I2S_NUM_1");
     else {
-      micUse = setupMic(); 
-      if (micUse) LOG_INF("Sound capture is available using %s mic on I2S%i with gain %d", micLabels[I2Smic], MIC_CHAN, micGain);
-      else LOG_WRN("Unable to start ESP mic");
+      if (micSdPin <= 0) LOG_WRN("Microphone pins not defined");
+      else {
+        micUse = setupMic(); 
+        if (micUse) LOG_INF("Sound capture is available using %s mic on I2S%i with gain %d", micLabels[I2Smic], MIC_CHAN, micGain);
+        else LOG_WRN("Unable to start ESP mic");
+      }
     }
+  }
+  if (!spkrRem) {
     if (mampSdIo <= 0) LOG_WRN("Amplifier pins not defined");
     else {
       ampUse = setupAmp();
@@ -481,7 +518,7 @@ void prepAudio() {
       else LOG_WRN("Unable to start ESP amp");
     }
   }
-
+  
   if (sampleBuffer == NULL) sampleBuffer = (int16_t*)malloc(sampleBytes);
   if (wsBuffer == NULL) wsBuffer = (uint8_t*)malloc(MAX_PAYLOAD_LEN);
   if (audioBuffer == NULL && psramFound()) audioBuffer = (uint8_t*)ps_malloc(sampleBytes);
@@ -495,7 +532,13 @@ void prepAudio() {
   // Audio task only needed for esp microphone
   if (!micUse) return;
 #endif
-  if (audioHandle == NULL) xTaskCreateWithCaps(audioTask, "audioTask", AUDIO_STACK_SIZE, NULL, AUDIO_PRI, &audioHandle, HEAP_MEM);
+
+  // Initialize event-driven wait semaphores
+  if (wsAudioReadySemaphore == NULL) {
+    wsAudioReadySemaphore = xSemaphoreCreateBinary();
+  }
+  // Note: audioReadySemaphore is defined globally above to share with streamServer.cpp
+  if (audioHandle == NULL) xTaskCreateWithCaps(audioTask, "audioTask", AUDIO_STACK_SIZE, NULL, AUDIO_PRI, &audioHandle, STACK_MEM);
 #ifdef ISCAM
   xTaskNotifyGive(audioHandle);
 #endif
